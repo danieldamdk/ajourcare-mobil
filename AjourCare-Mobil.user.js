@@ -1,8 +1,15 @@
 // ==UserScript==
 // @name         AjourCare Mobil · Læsevisning
 // @namespace    dk.ajourcare.mobil.local
-// @version      0.2.0
-// @description  Valgfri læsevisning af synlige rækker på Ledige vagter og Book vagt.
+// @version      0.3.0
+// @description  Læsevisning af vagter, vikarer og overlevering i egen SharePoint-session.
+// @match        https://ajourcare.temponizer.dk/
+// @match        https://ajourcare.temponizer.dk/index.php
+// @match        https://vipvikaraps.sharepoint.com/sites/Vikarkonsulenter
+// @match        https://vipvikaraps.sharepoint.com/sites/Vikarkonsulenter/
+// @match        https://vipvikaraps.sharepoint.com/sites/Vikarkonsulenter/?*
+// @match        https://vipvikaraps.sharepoint.com/sites/Vikarkonsulenter/SitePages/*
+// @match        https://vipvikaraps.sharepoint.com/sites/Vikarkonsulenter/Lists/TemponizerOverlevering/AllItems.aspx*
 // @match        https://ajourcare.temponizer.dk/index.php?page=freevagter*
 // @match        https://ajourcare.temponizer.dk/?page=freevagter*
 // @match        https://ajourcare.temponizer.dk/index.php?page=findvikar&*
@@ -52,8 +59,8 @@ function mount(source) {
   const host=el('ac-mobil-pilot');
   const root=host.attachShadow({mode:'open'});
   const dialog=el('dialog');
-  dialog.setAttribute('aria-label',demo?'AjourCare mobil, fiktive data':'Mobilvisning af Temponizer');
-  const launcher=button(demo?'Åbn demo':'Mobilvisning',open,'launch');
+  dialog.setAttribute('aria-label',demo?'AjourCare mobil, fiktive data':source.handover?'Overlevering i SharePoint':'Mobilvisning af Temponizer');
+  const launcher=button(demo?'Åbn demo':source.handover?'Overlevering':'Mobilvisning',open,'launch');
   const style=el('style','',css);
   root.append(style,launcher,dialog);
   for(const name of ['keydown','keyup','keypress','input','change','click','pointerdown','pointerup','submit']) {
@@ -61,9 +68,13 @@ function mount(source) {
   }
   document.body.append(host);
   const workers=!!source.finding;
+  const transfer=source.handover?handoverPanel({el,button,screenView,alert:t=>alert(t),dialog,close}):null;
   let filter='Alle', query='', snapshot, main, title, offset=0;
-  let features;
+  let features,guard;
+  let distance='',profession='',sort='',panelOpen=false;
+  function clearOptions(){distance='';profession='';sort='';panelOpen=false}
   function reset(){
+    clearOptions();
     offset=0;
     filter='Alle';
     query='';
@@ -81,11 +92,23 @@ function mount(source) {
   function open(){
     if (dialog.open) return;
     scale();
+    if(transfer&&!atWorkSite())return;
+    if(!demo){
+      const start=location.href;
+      guard=setInterval(()=>{if(!host.isConnected || !dialog.open || location.href!==start || document.hidden)close()},240);
+    }
+    if(transfer){
+      dialog.showModal();
+      transfer.load();
+      return;
+    }
     reset();
     dialog.showModal();
     list();
   }
   function close(){
+    clearInterval(guard);
+    transfer?.end();clearOptions();
     if(dialog.open) dialog.close();
     dialog.replaceChildren();
     snapshot=null; main=null; title=null; query=''; offset=0;
@@ -177,11 +200,28 @@ function mount(source) {
     const group=el('div','between');
     group.append(el('div','context',job.category),
       button('Vis kategorier',()=>handoff(()=>source.showCategories(job)),'link'));
-    area.append(info,group);
+    const tabs=el('details','fold');
+    tabs.append(el('summary','','Vikarkategorier'));
+    for(const entry of job.tabs)tabs.append(el('div',entry===job.category?'category active':'category',entry));
+    tabs.append(el('div','notice','Skift fane i Temponizer med Vis kategorier. Åbn derefter Mobilvisning igen.'));
+    area.append(info,tabs,group);
   }
   function list(message='',key=''){
     const {items,partial}=snapshot;
-    const area=screenView(workers?'Find vikar':'Ledige vagter');
+    const area=screenView(source.home?'Overblik':workers?'Find vikar':'Ledige vagter');
+    if(source.home){
+      area.append(button('Ledige vagter',()=>switchPage(freeList),'primary'),
+        button('Overlevering',()=>switchPage(workSite+'/'),'secondary'),
+        el('p','muted','Åbn Overlevering i SharePoint med din arbejdskonto. Tryk på Overlevering igen på SharePoint-siden.'));
+      return;
+    }
+    if(!demo){
+      const nav=el('nav');
+      if(workers)nav.append(button('Ledige vagter',()=>switchPage(freeList),'tab'));
+      const transferLink=button('Overlevering',()=>switchPage(workSite+'/'),'tab');
+      transferLink.prepend(icon('chat'));
+      nav.append(transferLink);dialog.append(nav);
+    }
     if(message) area.append(alert(message));
     if(!demo){
       const info=el('div','between info');
@@ -210,18 +250,58 @@ function mount(source) {
     const result=el('div','result');
     const count=el('div','caption');
     count.setAttribute('role','status');
+    const km=s=>/^\d+([,.]\d+)?\s*km$/i.test(s.km)?Number.parseFloat(s.km.replace(',','.')):Infinity;
+    if(workers){
+      const folder=el('details','fold optionBox'),heading=el('summary','','Filtre og sortering');
+      folder.open=panelOpen;folder.addEventListener('toggle',()=>{if(folder.isConnected)panelOpen=folder.open});
+      const box=el('div','options');
+      const field=(name,element)=>{
+        const label=el('label','',name);
+        element.setAttribute('aria-label',name);
+        label.append(element);box.append(label);
+      };
+      const choose=(name,values,selected,onchange)=>{
+        const sel=el('select','lookup');
+        for(const [value,title] of values){
+          const opt=el('option','',title);
+          opt.value=value;opt.selected=value===selected;sel.append(opt);
+        }
+        field(name,sel);sel.addEventListener('change',()=>{onchange(sel.value);show()});
+      };
+      const titles=[...new Set(items.map(i=>i.title).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'da'));
+      choose('Faggruppe',[['','Alle'],...titles.map(t=>[t,t])],profession,v=>profession=v);
+      const limit=el('input','lookup');limit.inputMode='decimal';limit.type='text';limit.autocomplete='off';limit.value=distance;limit.placeholder='Alle';
+      field('Maks. km',limit);limit.addEventListener('input',()=>{distance=limit.value.trim();show()});
+      choose('Sortér efter',[['','Temponizer'],['km','Kortest afstand'],['name','Navn A–Å']],sort,v=>sort=v);
+      box.append(button('Nulstil',()=>{clearOptions();list()},'link'));
+      folder.append(heading,box);
+      area.append(bar,folder);
+    }
     function show(){
       const term=query.trim().toLocaleLowerCase('da');
+      let unknownKm=0;
+      const limit=distance===''?Infinity:/^\d+([,.]\d+)?$/.test(distance)?Number(distance.replace(',','.')):NaN;
       const matches=items.filter(s=>{
         if(filter==='Med interesse' && !(s.count>0)) return false;
         if(filter==='Multivagter' && s.kind!=='multi') return false;
         const text=workers?[s.name,s.title,s.note]:[s.date,s.time,s.role,s.customer,s.order];
-        return text.join(' ').toLocaleLowerCase('da').includes(term);
+        if(!text.join(' ').toLocaleLowerCase('da').includes(term))return false;
+        if(!workers)return true;
+        if(profession && s.title!==profession)return false;
+        if(distance!==''&&!Number.isFinite(km(s))){unknownKm++;return false}
+        return km(s)<=limit;
       });
+      if(sort==='km')matches.sort((a,b)=>km(a)-km(b));
+      if(sort==='name')matches.sort((a,b)=>a.name.localeCompare(b.name,'da'));
       const multi=matches.filter(s=>s.kind==='multi').length;
       const single=matches.length-multi;
       count.textContent=workers?(matches.length===1?'1 vist vikar':matches.length+' viste vikarer'):
         single+' enkeltvagt'+(single===1?'':'er')+'  ·  '+multi+' multivagt'+(multi===1?'':'er');
+      if(workers){
+        if(profession)count.textContent+=' · '+profession;
+        if(distance)count.textContent+=' · '+(Number.isFinite(limit)?'maks. '+distance+' km':'Ugyldig afstand');
+        if(unknownKm)count.textContent+=' · '+unknownKm+' med ukendt afstand er udeladt';
+      }
       if(!demo && filter==='Med interesse'){
         const unknown=items.filter(s=>s.count===null && [s.date,s.time,s.role,s.customer,s.order].join(' ').toLocaleLowerCase('da').includes(term)).length;
         if(unknown)count.textContent=matches.length+' med bekræftet interesse · '+unknown+' med ukendt interessetal';
@@ -229,7 +309,7 @@ function mount(source) {
       for(const b of filters.children) b.setAttribute('aria-pressed',String(filter===b.textContent));
       result.replaceChildren();
       if(!matches.length){
-        result.append(alert('Ingen viste rækker passer til din søgning.'),button('Ryd søgning og filtre',()=>{query='';filter='Alle';list()},'secondary'));
+        result.append(alert('Ingen viste rækker passer til din søgning.'),button('Ryd søgning og filtre',()=>{query='';filter='Alle';clearOptions();list()},'secondary'));
       }
       for(const s of matches){
         const btn=button('',()=>{offset=area.scrollTop;details(s)},'row');
@@ -242,7 +322,8 @@ function mount(source) {
     if(!workers) for(const name of ['Alle','Med interesse','Multivagter']){
       filters.append(button(name,()=>{filter=name;show()}));
     }
-    area.append(bar,filters,count,result);
+    if(!workers)area.append(bar,filters);
+    area.append(count,result);
     show();
     if(key) {
       area.scrollTop=offset;
@@ -254,12 +335,621 @@ function mount(source) {
   if(!demo) {
     document.addEventListener('visibilitychange',()=>{if(document.hidden)close()});
     window.addEventListener('pagehide',close);
+    window.addEventListener('popstate',close);
+    window.addEventListener('hashchange',close);
   }
   window.addEventListener('resize',scale);
   scale();
   if(demo) open();
 }
-const css=":host {\n  all: initial; --ink: #122e45; --navy:#102e48; --paper:#f0f4f7; --muted:#506479;\n  --line:#d5dfe6; --accent:#00665f; --green:#d8f3eb; --red:#ff8286;\n  color-scheme:light; font:16px/1.4 -apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;\n  color:var(--ink); text-align:left; direction:ltr;\n}\n*, *::before,*::after {box-sizing:border-box}\nbutton,input,textarea {font:inherit;color:inherit; border:0; border-radius:0; margin:0; padding:0;background:none}\nbutton {cursor:pointer;touch-action:manipulation;min-height:44px;font-weight:650}\nbutton:active {filter:brightness(.93)}\nbutton:disabled {background:#d9e3e7;color:#485d6d;cursor:default}\nbutton:focus-visible, input:focus-visible, textarea:focus-visible {outline:3px solid #2281c8; outline-offset:2px}\nheader button:focus-visible {outline-color:#fff;outline-offset:-3px}\nsvg {width:21px;height:21px;stroke:currentColor;stroke-width:1.9;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}\n.launch {position:fixed;left:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:2147483645;\n  background:var(--navy);color:white;padding:10px 16px;border:2px solid white;box-shadow:0 2px 6px #102e4826;border-radius:12px;zoom:var(--mag,1)}\n:host(:has(dialog[open])) .launch {display:none}\ndialog {padding:0;border:0;position:fixed;inset:0;margin:auto;max-height:none;max-width:none;overflow:hidden;\n  width:min(calc(var(--frameWidth,100vw) / var(--mag,1)),540px);height:min(calc(100vh / var(--mag,1)),960px);height:min(calc(var(--frameHeight,100dvh) / var(--mag,1)),960px);\n  color:var(--ink);background:var(--paper);zoom:var(--mag,1);font:inherit;overscroll-behavior:contain}\ndialog[open] {display:flex;flex-direction:column}\ndialog::backdrop {background:#102e4861}\nheader {flex:none;background:var(--navy);color:white;padding:calc(6px + env(safe-area-inset-top)) 16px 16px}\n.flex,.brand,.between,.plain,.search,.row,.person,.thread,nav,.tab,.filters,.time {display:flex;align-items:center}\n.flex {gap:8px;justify-content:space-between}\n.brand {font-size:19px;font-weight:750;letter-spacing:-.7px}\n.brand svg {color:var(--red);margin-right:6px;width:25px;height:25px}\n.brand span {color:#b4e8dd}\n.flag {font-size:12px;color:#c5f6ea;font-weight:600;white-space:nowrap;margin-right:auto}\n.plain {gap:5px;font-size:15px;justify-content:center;min-width:44px}\n.small {font-size:13px;font-weight:550;color:#e3eaf0}\nh1 {font-size:28px;line-height:1.16;letter-spacing:-.7px;outline:none;margin:5px 0 0;overflow-wrap:anywhere}\nh2 {font-size:20px;letter-spacing:-.4px;margin:20px 0 10px}\nmain {padding:16px 14px calc(18px + env(safe-area-inset-bottom));overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;overflow-wrap:anywhere}\nmain:has(+nav) {padding-bottom:18px}\n.between {justify-content:space-between;gap:6px;flex-wrap:wrap}\n.info {margin:-8px 0 6px;font-size:13px;color:var(--muted)}\n.search,.lookup,textarea {width:100%;background:#fff;border:1px solid #c2d0db;border-radius:10px;padding:0 12px;min-height:46px}\n.search {gap:8px;color:var(--muted)}\n.search input {width:100%;min-width:0;color:var(--ink);height:44px}\n.search input:focus {outline:0}\n.search:focus-within {outline:2px solid #2281c8;outline-offset:1px}\n::placeholder {color:#5d7180;opacity:1}\n.filters {display:grid;grid-template-columns: .65fr 1.3fr 1.15fr;padding:3px;margin:12px 0 0;background:#dfe7ed;border-radius:10px}\n.filters:empty {display:none}\n.filters button {font-size:14px;font-weight:600;color:#445969;padding:0 3px;border-radius:8px}\n.filters button[aria-pressed=true] {background:white;color:var(--ink);box-shadow:0 1px 3px #102e4822}\n.caption {color:var(--muted);font-size:14px;font-weight:600;margin:14px 2px 10px}\n.row,.person,.thread,main>.card {background:white;width:100%;border:1px solid var(--line);border-radius:12px;text-align:left;padding:14px;margin:0 0 10px;gap:8px;font-weight:400}\n.row>svg,.person>svg,.thread>svg {margin-left:auto;color:#63788b;width:18px}\n.card,.lines {min-width:0;display:block;flex:1}\n.time {font-size:22px;gap:8px;line-height:1.2;font-weight:700;letter-spacing:-.5px;margin:5px 0 8px;flex-wrap:wrap;font-variant-numeric:tabular-nums}\n.customer,.meta {display:block}\n.customer {font-weight:650;font-size:16px}\n.date {font-size:14px;color:#40586b;font-weight:600}\n.meta {color:var(--muted);font-size:14px;line-height:1.4;margin-top:3px}\n.badge,.group {font-weight:650;font-size:12px;letter-spacing:0;padding:4px 8px;border-radius:6px;background:#ecf0f3;color:#4a6070}\n.yes {background:var(--green);color:#00604f}\n.group {background:#fff1ce;color:#774907}\n.note {font-size:15px;color:#65420a;border-left:3px solid #c98100;padding:12px;background:#fff2cf;margin:4px 0 12px;border-radius:4px}\n.muted,.context {line-height:1.5;color:var(--muted);font-size:15px;margin:12px 0}\n.context {font-weight:600;margin:0}\n.primary,.secondary {width:100%;border-radius:10px;min-height:50px;padding:12px;background:var(--accent);color:white;margin:6px 0}\n.secondary {background:#fff;color:var(--accent);border:1px solid var(--accent)}\n.link {color:var(--accent);font-size:14px}\nnav {flex:none;justify-content:space-around;background:white;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}\n.tab {color:#556879;position:relative;gap:8px;justify-content:center;min-height:58px;flex:1;font-size:15px}\n.tab[aria-current] {color:var(--accent)}\n.tab[aria-current]::before {position:absolute;content:\"\";height:3px;top:0;width:68px;background:currentColor}\n.people {margin-top:12px}\n.avatar {display:grid;place-items:center;min-width:44px;height:44px;background:#dfedf6;color:#244864;font-weight:700;border-radius:50%;font-size:15px}\n.person,.thread {gap:12px;padding:12px}\n.thread .meta {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.messages {display:flex;flex-direction:column;gap:12px;padding:8px 0}\n.bubble {padding:12px 14px;border:1px solid var(--line);background:white;max-width:90%;border-radius:12px 12px 12px 2px;align-self:start;white-space:pre-wrap}\n.bubble strong {font-size:13px;color:var(--muted);display:block;margin-bottom:4px}\n.own {border-color:#b5e3d8;background:var(--green);align-self:end;border-radius:12px 12px 2px}\n.own strong {color:#005647}\ntextarea {padding:12px;resize:vertical;display:block}\n@media(min-width:560px) and (pointer:fine) {\n  dialog {height:min(94dvh,920px);border-radius:18px;box-shadow:0 18px 56px #102e4830}\n  main {padding-inline:20px}\n  header {padding-inline:22px}\n}\n@media(hover:hover) {.row:hover,.person:hover,.thread:hover {border-color:var(--accent)}}\n@media(max-width:359px){\n  header {padding-inline:10px}\n  .brand {font-size:16px}\n  .brand svg {width:20px;margin-right:4px}\n  .flag,.small {font-size:11px}\n  main {padding-inline:10px}\n  .filters button {font-size:13px}\n  .row {gap:2px;padding:12px 10px}\n  .time {font-size:20px}\n}\n@media(max-height:500px){\n  header {padding-block:0 6px} h1 {font-size:20px;margin:0}\n  .tab {min-height:44px}\n}\n.check,.choice,summary {cursor:pointer;min-height:46px;display:flex;align-items:center;font-size:15px;gap:10px;padding:8px 10px;background:white;border-bottom:1px solid var(--line);line-height:1.35}\n.check input {accent-color:var(--accent);width:21px;height:21px;flex:none;cursor:pointer}\n.check:has(input:checked) {background:#e2f5ee}\n.fold,.preview,.choice {background:white;border-radius:10px;margin-bottom:8px;border:1px solid var(--line);overflow:hidden}\nsummary {font-weight:650;justify-content:space-between;border:0;padding:12px}\nsummary::after {content:\"+\";font-size:19px;color:var(--accent)}\n.fold[open] summary::after {content:\"−\"}\ndl {padding:0 12px 12px;margin:0}\ndt {margin-top:10px;font-size:13px;color:var(--muted)}\ndd {margin:2px 0}\n.preview {padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}\n.preview strong {display:block;color:var(--accent);margin-bottom:6px}\n.actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}\n.actions button {padding:7px 4px;min-height:44px;font-size:15px;margin:0 0 8px}\n.choice {width:100%;text-align:left;justify-content:space-between}\n.choice[aria-pressed=true] {border-color:var(--accent);background:var(--green);color:var(--accent)}\n.choice strong {font-variant-numeric:tabular-nums}\n.reminder {color:#783510;background:#fff0d6;padding:8px 10px;margin-bottom:10px;border-radius:6px;font-size:14px;font-weight:600}\n.worker {background:#fff;display:flex;align-items:stretch;border-radius:10px;margin-bottom:8px;border:1px solid var(--line);overflow:hidden}\n.worker .check {flex:none;width:46px;justify-content:center;border:none;padding:0}\n.worker .check span {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}\n.worker .person {min-width:0;gap:4px;flex:1;margin:0;padding:10px 10px 10px 2px;border:0}\n.worker .avatar {display:none}\n.worker .check:has(input:checked)+.person {background:#e2f5ee}\n.worker:focus-within {outline:2px solid #2281c8}\n.positive,.warn {font-size:13px;display:block;font-weight:600;margin-top:3px;color:var(--accent)}\n.warn {color:#9a370a}\n.cancelLink,.danger {min-height:48px;color:#a52a35;width:100%;margin:12px 0}\n.danger {background:#a52a35;color:white;border-radius:10px;padding:12px}\nselect.lookup {font:inherit;color:var(--ink);margin:8px 0}\n.stick {position:sticky;top:0;z-index:1;box-shadow:0 0 0 6px var(--paper)}\n.selection:not(:empty) {position:sticky;bottom:0;background:#fff;box-shadow:0 0 0 6px var(--paper),0 -6px 12px #11284025;border-radius:10px;padding:6px 8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}\n.selection .primary {flex:1;font-size:15px;margin:0}\n.selection .warn {width:100%}\n.selection .link {min-width:56px}\n.selection .primary,.selection .link {padding:6px}\nmain:has(.selection:not(:empty)) {scroll-padding-bottom:118px}\n@media(max-width:359px){.actions button,.selection .primary {font-size:14px}}";
+const css=":host {\n  all: initial; --ink: #122e45; --navy:#102e48; --paper:#f0f4f7; --muted:#506479;\n  --line:#d5dfe6; --accent:#00665f; --green:#d8f3eb; --red:#ff8286;\n  color-scheme:light; font:16px/1.4 -apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;\n  color:var(--ink); text-align:left; direction:ltr;\n}\n*, *::before,*::after {box-sizing:border-box}\nbutton,input,textarea {font:inherit;color:inherit; border:0; border-radius:0; margin:0; padding:0;background:none}\nbutton {cursor:pointer;touch-action:manipulation;min-height:44px;font-weight:650}\nbutton:active {filter:brightness(.93)}\nbutton:disabled {background:#d9e3e7;color:#485d6d;cursor:default}\nbutton:focus-visible, input:focus-visible, textarea:focus-visible {outline:3px solid #2281c8; outline-offset:2px}\nheader button:focus-visible {outline-color:#fff;outline-offset:-3px}\nsvg {width:21px;height:21px;stroke:currentColor;stroke-width:1.9;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}\n.launch {position:fixed;left:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:2147483645;\n  background:var(--navy);color:white;padding:10px 16px;border:2px solid white;box-shadow:0 2px 6px #102e4826;border-radius:12px;zoom:var(--mag,1)}\n:host(:has(dialog[open])) .launch {display:none}\ndialog {padding:0;border:0;position:fixed;inset:0;margin:auto;max-height:none;max-width:none;overflow:hidden;\n  width:min(calc(var(--frameWidth,100vw) / var(--mag,1)),540px);height:min(calc(100vh / var(--mag,1)),960px);height:min(calc(var(--frameHeight,100dvh) / var(--mag,1)),960px);\n  color:var(--ink);background:var(--paper);zoom:var(--mag,1);font:inherit;overscroll-behavior:contain}\ndialog[open] {display:flex;flex-direction:column}\ndialog::backdrop {background:#102e4861}\nheader {flex:none;background:var(--navy);color:white;padding:calc(6px + env(safe-area-inset-top)) 16px 16px}\n.flex,.brand,.between,.plain,.search,.row,.person,.thread,nav,.tab,.filters,.time {display:flex;align-items:center}\n.flex {gap:8px;justify-content:space-between}\n.brand {font-size:19px;font-weight:750;letter-spacing:-.7px}\n.brand svg {color:var(--red);margin-right:6px;width:25px;height:25px}\n.brand span {color:#b4e8dd}\n.flag {font-size:12px;color:#c5f6ea;font-weight:600;white-space:nowrap;margin-right:auto}\n.plain {gap:5px;font-size:15px;justify-content:center;min-width:44px}\n.small {font-size:13px;font-weight:550;color:#e3eaf0}\nh1 {font-size:28px;line-height:1.16;letter-spacing:-.7px;outline:none;margin:5px 0 0;overflow-wrap:anywhere}\nh2 {font-size:20px;letter-spacing:-.4px;margin:20px 0 10px}\nmain {padding:16px 14px calc(18px + env(safe-area-inset-bottom));overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;overflow-wrap:anywhere}\nmain:has(+nav) {padding-bottom:18px}\n.between {justify-content:space-between;gap:6px;flex-wrap:wrap}\n.info {margin:-8px 0 6px;font-size:13px;color:var(--muted)}\n.search,.lookup,textarea {width:100%;background:#fff;border:1px solid #c2d0db;border-radius:10px;padding:0 12px;min-height:46px}\n.search {gap:8px;color:var(--muted)}\n.search input {width:100%;min-width:0;color:var(--ink);height:44px}\n.search input:focus {outline:0}\n.search:focus-within {outline:2px solid #2281c8;outline-offset:1px}\n::placeholder {color:#5d7180;opacity:1}\n.filters {display:grid;grid-template-columns: .65fr 1.3fr 1.15fr;padding:3px;margin:12px 0 0;background:#dfe7ed;border-radius:10px}\n.filters:empty {display:none}\n.filters button {font-size:14px;font-weight:600;color:#445969;padding:0 3px;border-radius:8px}\n.filters button[aria-pressed=true] {background:white;color:var(--ink);box-shadow:0 1px 3px #102e4822}\n.caption {color:var(--muted);font-size:14px;font-weight:600;margin:14px 2px 10px}\n.row,.person,.thread,main>.card {background:white;width:100%;border:1px solid var(--line);border-radius:12px;text-align:left;padding:14px;margin:0 0 10px;gap:8px;font-weight:400}\n.row>svg,.person>svg,.thread>svg {margin-left:auto;color:#63788b;width:18px}\n.card,.lines {min-width:0;display:block;flex:1}\n.time {font-size:22px;gap:8px;line-height:1.2;font-weight:700;letter-spacing:-.5px;margin:5px 0 8px;flex-wrap:wrap;font-variant-numeric:tabular-nums}\n.customer,.meta {display:block}\n.customer {font-weight:650;font-size:16px}\n.date {font-size:14px;color:#40586b;font-weight:600}\n.meta {color:var(--muted);font-size:14px;line-height:1.4;margin-top:3px}\n.badge,.group {font-weight:650;font-size:12px;letter-spacing:0;padding:4px 8px;border-radius:6px;background:#ecf0f3;color:#4a6070}\n.yes {background:var(--green);color:#00604f}\n.group {background:#fff1ce;color:#774907}\n.note {font-size:15px;color:#65420a;border-left:3px solid #c98100;padding:12px;background:#fff2cf;margin:4px 0 12px;border-radius:4px}\n.muted,.context {line-height:1.5;color:var(--muted);font-size:15px;margin:12px 0}\n.context {font-weight:600;margin:0}\n.primary,.secondary {width:100%;border-radius:10px;min-height:50px;padding:12px;background:var(--accent);color:white;margin:6px 0}\n.secondary {background:#fff;color:var(--accent);border:1px solid var(--accent)}\n.link {color:var(--accent);font-size:14px}\nnav {flex:none;justify-content:space-around;background:white;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}\n.tab {color:#556879;position:relative;gap:8px;justify-content:center;min-height:58px;flex:1;font-size:15px}\n.tab[aria-current] {color:var(--accent)}\n.tab[aria-current]::before {position:absolute;content:\"\";height:3px;top:0;width:68px;background:currentColor}\n.people {margin-top:12px}\n.avatar {display:grid;place-items:center;min-width:44px;height:44px;background:#dfedf6;color:#244864;font-weight:700;border-radius:50%;font-size:15px}\n.person,.thread {gap:12px;padding:12px}\n.thread .meta {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.messages {display:flex;flex-direction:column;gap:12px;padding:8px 0}\n.bubble {padding:12px 14px;border:1px solid var(--line);background:white;max-width:90%;border-radius:12px 12px 12px 2px;align-self:start;white-space:pre-wrap}\n.bubble strong {font-size:13px;color:var(--muted);display:block;margin-bottom:4px}\n.own {border-color:#b5e3d8;background:var(--green);align-self:end;border-radius:12px 12px 2px}\n.own strong {color:#005647}\ntextarea {padding:12px;resize:vertical;display:block}\n@media(min-width:560px) and (pointer:fine) {\n  dialog {height:min(94dvh,920px);border-radius:18px;box-shadow:0 18px 56px #102e4830}\n  main {padding-inline:20px}\n  header {padding-inline:22px}\n}\n@media(hover:hover) {.row:hover,.person:hover,.thread:hover {border-color:var(--accent)}}\n@media(max-width:359px){\n  header {padding-inline:10px}\n  .brand {font-size:16px}\n  .brand svg {width:20px;margin-right:4px}\n  .flag,.small {font-size:11px}\n  main {padding-inline:10px}\n  .filters button {font-size:13px}\n  .row {gap:2px;padding:12px 10px}\n  .time {font-size:20px}\n}\n@media(max-height:500px){\n  header {padding-block:0 6px} h1 {font-size:20px;margin:0}\n  .tab {min-height:44px}\n}\n.check,.choice,summary {cursor:pointer;min-height:46px;display:flex;align-items:center;font-size:15px;gap:10px;padding:8px 10px;background:white;border-bottom:1px solid var(--line);line-height:1.35}\n.check input {accent-color:var(--accent);width:21px;height:21px;flex:none;cursor:pointer}\n.check:has(input:checked) {background:#e2f5ee}\n.fold,.preview,.choice {background:white;border-radius:10px;margin-bottom:8px;border:1px solid var(--line);overflow:hidden}\nsummary {font-weight:650;justify-content:space-between;border:0;padding:12px}\nsummary::after {content:\"+\";font-size:19px;color:var(--accent)}\n.fold[open] summary::after {content:\"−\"}\ndl {padding:0 12px 12px;margin:0}\ndt {margin-top:10px;font-size:13px;color:var(--muted)}\ndd {margin:2px 0}\n.preview {padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}\n.preview strong {display:block;color:var(--accent);margin-bottom:6px}\n.actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}\n.actions button {padding:7px 4px;min-height:44px;font-size:15px;margin:0 0 8px}\n.choice {width:100%;text-align:left;justify-content:space-between}\n.choice[aria-pressed=true] {border-color:var(--accent);background:var(--green);color:var(--accent)}\n.choice strong {font-variant-numeric:tabular-nums}\n.reminder {color:#783510;background:#fff0d6;padding:8px 10px;margin-bottom:10px;border-radius:6px;font-size:14px;font-weight:600}\n.worker {background:#fff;display:flex;align-items:stretch;border-radius:10px;margin-bottom:8px;border:1px solid var(--line);overflow:hidden}\n.worker .check {flex:none;width:46px;justify-content:center;border:none;padding:0}\n.worker .check span {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}\n.worker .person {min-width:0;gap:4px;flex:1;margin:0;padding:10px 10px 10px 2px;border:0}\n.worker .avatar {display:none}\n.worker .check:has(input:checked)+.person {background:#e2f5ee}\n.worker:focus-within {outline:2px solid #2281c8}\n.positive,.warn {font-size:13px;display:block;font-weight:600;margin-top:3px;color:var(--accent)}\n.warn {color:#9a370a}\n.cancelLink,.danger {min-height:48px;color:#a52a35;width:100%;margin:12px 0}\n.danger {background:#a52a35;color:white;border-radius:10px;padding:12px}\nselect.lookup {font:inherit;color:var(--ink);margin:8px 0}\n.stick {position:sticky;top:0;z-index:1;box-shadow:0 0 0 6px var(--paper)}\n.selection:not(:empty) {position:sticky;bottom:0;background:#fff;box-shadow:0 0 0 6px var(--paper),0 -6px 12px #11284025;border-radius:10px;padding:6px 8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}\n.selection .primary {flex:1;font-size:15px;margin:0}\n.selection .warn {width:100%}\n.selection .link {min-width:56px}\n.selection .primary,.selection .link {padding:6px}\nmain:has(.selection:not(:empty)) {scroll-padding-bottom:118px}\n@media(max-width:359px){.actions button,.selection .primary {font-size:14px}}\n.days,.dayFilters {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}\n.dayFilters {margin:10px 0}\n.plainDay {padding:6px 2px;font-size:13px;border:1px solid var(--line);border-radius:8px;background:#fff;overflow-wrap:anywhere}\n.plainDay[aria-pressed=true] {background:var(--accent);border-color:var(--accent);color:white}\n.plainDay:disabled {background:#dce4e9;color:#465c71}\n.notice {padding:10px;font-size:14px;color:var(--muted);margin:0}\n.event {background:white;padding:14px;border:1px solid var(--line);border-radius:12px;margin:10px 0}\n.chips {display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}\n.chips:empty {display:none}\n.category {padding:8px 12px;border-top:1px solid var(--line);font-size:15px}\n.category.active {background:var(--green);font-weight:700}\n.optionBox {margin:8px 0}\n.options {display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:10px;padding:4px 12px 12px;align-items:end}\n.options label {font-size:14px;color:var(--muted);font-weight:600;min-width:0}\n.options select.lookup,.options input.lookup {font-size:16px;margin:4px 0 0;padding:4px 6px;min-width:0;max-width:100%;color:var(--ink);font-weight:400}\n.dayFilters .meta {font-size:13px;align-self:center}\n.event {overflow-wrap:anywhere}\n.calendarDate {height:44px;min-width:0;width:146px;padding:4px 6px;border:1px solid var(--line);border-radius:8px;background:white;color:var(--ink)}\n.calendarDate + button {padding:4px 7px;border-radius:8px}\n.calendarDate + button:disabled {background:none;color:#687b8c}\n.calendarDate + button:not(:disabled) {background:var(--accent);color:white}\nmain > .meta + .customer {margin-top:5px}\nmain > .between:has(.calendarDate) {margin:6px 0}\n.markImportant {color:#8e1623;background:#ffeaec;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:650}\n.bodytext {white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0;line-height:1.55}\n.reply {margin-top:12px;border-left:3px solid #aacbc6;padding:6px 0 0 12px}\n.reply .bodytext {font-size:15px}\n.dayFilters+.fold summary {font-size:14px;color:var(--muted);padding:8px 12px}\n@media(max-width:360px){.dayFilters{grid-template-columns:repeat(2,minmax(0,1fr))}}";
+let handoverWorkDayFormatter;
+  function handoverWorkDate(time) {
+
+    handoverWorkDayFormatter ??= new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Copenhagen'});
+    return handoverWorkDayFormatter.format(new Date(time).getTime()-3600000);
+  }
+  function handoverFormatRanges(text, format, maxMask=15) {
+    return handoverRanges(text, format, mask=>Number.isSafeInteger(mask) && mask>=1 && mask<=maxMask, true);
+  }
+
+  function handoverMentionRanges(text, mentions) {
+    return handoverRanges(text, mentions, (id,start,end)=>{
+      if (typeof id!=='string' || !/^[1-9]\d{0,11}$/.test(id) || end-start>150) return false;
+      const name=text.slice(start,end);
+      return name===name.trim() && /\p{L}/u.test(name) && !/[<>\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name);
+    }, false);
+  }
+
+  function handoverRanges(text, entries, accepts, merge) {
+    function invalid() {
+      throw Object.assign(new Error('Ugyldig tekstformatering.'), { code: 'HANDOVER_INVALID' });
+    }
+    function element(array, index) {
+      const property = Object.getOwnPropertyDescriptor(array, index);
+      if (!property || !Object.hasOwn(property, 'value')) invalid();
+      return property.value;
+    }
+    if (typeof text !== 'string') invalid();
+    if (entries === undefined) return [];
+    if (!Array.isArray(entries) || entries.length > text.length || Reflect.ownKeys(entries).length !== entries.length + 1) invalid();
+    const ranges = [];
+    for (let i = 0; i < entries.length; i++) {
+      const tuple = element(entries, i);
+      if (!Array.isArray(tuple) || tuple.length !== 3 || Reflect.ownKeys(tuple).length !== 4) invalid();
+      const start = element(tuple, 0), end = element(tuple, 1), value = element(tuple, 2);
+      const previous = ranges[ranges.length - 1];
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > text.length
+        || (previous && start < previous[1]) || !accepts(value,start,end)) invalid();
+
+      if (text.codePointAt(start - 1) > 0xffff || text.codePointAt(end - 1) > 0xffff) invalid();
+      if (merge && previous && start === previous[1] && value === previous[2]) previous[1] = end;
+      else ranges.push([start, end, value]);
+    }
+    return ranges;
+  }
+  function createDayReader() {
+    const states=['open','outlook','sent'];
+    const failure=()=>new Error('invalid');
+    function requireValid(condition) {
+      if (!condition) throw failure('HANDOVER_INVALID');
+    }
+
+    function validDate(value) {
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const stamp = Date.parse(value + 'T00:00:00Z');
+      return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === value;
+    }
+
+    function validTime(value) {
+      return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$/.test(value)
+        && validDate(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
+    }
+
+    function validText(value, maxLength) {
+      return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength
+        && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
+    }
+
+    function validId(value) {
+      return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(value);
+    }
+
+    function positiveId(value) { return Number.isSafeInteger(value) && value > 0; }
+
+    function ownRanges(record, key) {
+      const property = Object.getOwnPropertyDescriptor(record, key);
+      if (!property) {
+        requireValid(!(key in record));
+        return undefined;
+      }
+      requireValid(Object.hasOwn(property, 'value'));
+      return property.value;
+    }
+
+    const formatOf=(record,text)=>handoverFormatRanges(text,ownRanges(record,'format'));
+    const mentionsOf=(record,text)=>handoverMentionRanges(text,ownRanges(record,'mentions'));
+
+    function empty(date) { return { schema: 1, date, state: 'open', notes: [], delivery: null }; }
+
+    function validEdit(note,date) {
+      return validId(note.editId) && validTime(note.editedAt) && validDate(note.editedOn) && note.editedOn<=date;
+    }
+
+    function replaceContent(note,edit) {
+      const {format,mentions,...prior}=note;
+      return {...prior,text:edit.text,editId:edit.editId,editedAt:edit.editedAt,editedOn:edit.editedOn,
+        ...(edit.format?.length?{format:edit.format}:{}),...(edit.mentions?.length?{mentions:edit.mentions}:{})};
+    }
+
+    const taskActions=['take','release','finish','reopen','remind','cancelReminder'];
+    function checkTasks(changes,date) {
+      requireValid(Array.isArray(changes));
+      const roots=new Set(),versions=new Set();
+      for (const entry of changes) {
+        requireValid(entry && validId(entry.id) && !roots.has(entry.id));
+        const t=entry.task;
+        requireValid(t && validId(t.id) && !versions.has(t.id) && taskActions.includes(t.action) && positiveId(t.byId));
+        roots.add(entry.id);versions.add(t.id);
+        requireValid((t.ownerId===undefined && t.ownerName===undefined) ||
+          (positiveId(t.ownerId) && validText(t.ownerName,255)));
+        requireValid(t.action==='finish' ? validTime(t.finishedAt) && validText(t.finishedBy,255) &&
+          handoverWorkDate(t.finishedAt)===date : t.finishedAt===undefined && t.finishedBy===undefined);
+        requireValid((t.remindAt===undefined && t.reminderId===undefined && t.reminderById===undefined) ||
+          (!t.finishedAt && validTime(t.remindAt) && validId(t.reminderId) && positiveId(t.reminderById)));
+        requireValid(t.holdForReminder===undefined || t.holdForReminder===true);
+        if (t.action==='take') requireValid(t.ownerId===t.byId);
+        if (t.action==='release') requireValid(t.ownerId===undefined);
+        if (t.action==='remind') requireValid(t.reminderId===t.id && t.reminderById===t.byId);
+        if (t.action==='cancelReminder') requireValid(t.remindAt===undefined);
+      }
+    }
+
+    function checked(document, date) {
+      requireValid(document && document.schema === 1 && validDate(date) && document.date === date
+        && states.includes(document.state) && Array.isArray(document.notes));
+      const removals = document.removedNotes;
+      if (removals !== undefined) requireValid(Array.isArray(removals));
+      const removedIds = new Set();
+      for (const removal of removals || []) {
+        requireValid(removal && Array.isArray(removal.replies) && positiveId(removal.byId) && validTime(removal.at)
+          && (removal.carryStop===undefined || removal.carryStop===true));
+        for (const id of [removal.id, ...removal.replies]) {
+          requireValid(validId(id) && !removedIds.has(id));
+          removedIds.add(id);
+        }
+      }
+      const ids = new Set();
+      if (document.taskChanges!==undefined) checkTasks(document.taskChanges,date);
+      const seen = document.carryAcknowledgments;
+      const extra = document.carryExtra;
+      if (extra!==undefined) requireValid(Array.isArray(extra));
+      if (seen!==undefined) requireValid(Array.isArray(seen));
+      const seenSlots=new Map(), seenAccounts=new Map();
+      for (const ledger of [seen,extra]) {
+        const batch=new Set();
+        for (const ack of ledger || []) {
+          requireValid(ack && validId(ack.id) && validText(ack.reader,255) && positiveId(ack.byId) && validTime(ack.at)
+            && (ack.forEdit===undefined || validId(ack.forEdit))
+            && (ack.keepUntilRemoved===undefined || ack.keepUntilRemoved===true));
+          const slot=ack.id+':'+ack.reader, account=ack.id+':'+ack.byId;
+
+          requireValid(!batch.has(slot) && (!seenSlots.has(slot) || seenSlots.get(slot)===account)
+            && (!seenAccounts.has(account) || seenAccounts.get(account)===slot));
+          seenSlots.set(slot,account);seenAccounts.set(account,slot);batch.add(slot);
+        }
+      }
+      for (const note of document.notes) {
+        requireValid(note && validId(note.id) && !ids.has(note.id) && validText(note.text, 12000)
+          && positiveId(note.authorId) && validText(note.author, 255) && validText(note.initials, 12)
+          && validTime(note.createdAt) && typeof note.important === 'boolean' && note.task===undefined
+          && (note.replyTo === null || ids.has(note.replyTo) || removedIds.has(note.replyTo)));
+        requireValid((note.carryForward===undefined || (note.carryForward===true && note.replyTo===null))
+          && ((note.editId===undefined && note.editedOn===undefined && note.editedAt===undefined) || validEdit(note,date))
+          && (note.keepUntilRemoved===undefined || (note.keepUntilRemoved===true && note.carryForward===true))
+          && (note.carryFrom===undefined || (validDate(note.carryFrom) && note.carryFrom<=date))
+          && (note.carrySeen===undefined || (note.carryForward && Array.isArray(note.carrySeen)
+            && note.carrySeen.length<=6 && note.carrySeen.every(name=>validText(name,255)) && new Set(note.carrySeen).size===note.carrySeen.length)));
+        formatOf(note, note.text);
+        mentionsOf(note, note.text);
+        ids.add(note.id);
+      }
+
+      if (document.carryEdits!==undefined) {
+        requireValid(Array.isArray(document.carryEdits));
+        const byId=new Map();
+        for (const edit of document.carryEdits) {
+          requireValid(edit && validId(edit.id) && !byId.has(edit.id) && positiveId(edit.authorId)
+            && validEdit(edit,date) && edit.editedOn===date && validText(edit.text,12000));
+          formatOf(edit,edit.text);mentionsOf(edit,edit.text);
+          byId.set(edit.id,edit);
+        }
+        document={...document,notes:document.notes.map(n=>{
+          const edit=byId.get(n.id);
+          if (!edit) return n;
+          requireValid(n.authorId===edit.authorId && n.carryFrom && n.carryFrom<date);
+          return replaceContent(n,edit);
+        })};
+      }
+      if (document.savedMail!==undefined) {
+        const saved=document.savedMail;
+        requireValid(saved && validId(saved.id) && validText(saved.body,48000) && validText(saved.subject,255)
+          && !/[\r\n]/.test(saved.subject) && positiveId(saved.authorId) && validText(saved.author,255)
+          && validTime(saved.savedAt) && Array.isArray(saved.noteIds) && saved.noteIds.every(validId)
+          && new Set(saved.noteIds).size===saved.noteIds.length);
+        if (saved.noteEdits!==undefined) {
+          requireValid(Array.isArray(saved.noteEdits) && saved.noteEdits.every(pair=>Array.isArray(pair)
+            && pair.length===2 && saved.noteIds.includes(pair[0]) && validId(pair[1]))
+            && new Set(saved.noteEdits.map(pair=>pair[0])).size===saved.noteEdits.length);
+        }
+        handoverFormatRanges(saved.body,saved.format,63);
+        mentionsOf(saved,saved.body);
+      }
+      const cancellations = document.outlookCancellations;
+      if (cancellations !== undefined) requireValid(Array.isArray(cancellations));
+      const cancelledIds = new Set();
+      for (const entry of cancellations || []) {
+        requireValid(entry && validId(entry.id) && !cancelledIds.has(entry.id) && positiveId(entry.byId) && validTime(entry.at));
+        cancelledIds.add(entry.id);
+      }
+      const delivery = document.delivery;
+      if (document.state === 'open') {
+        requireValid(delivery === null);
+      } else {
+        requireValid(delivery && validId(delivery.id) && validText(delivery.subject, 255)
+          && !/[\r\n]/.test(delivery.subject) && validText(delivery.body, 48000)
+          && positiveId(delivery.requestedById) && validText(delivery.requestedBy, 255) && validTime(delivery.requestedAt));
+        requireValid(!cancelledIds.has(delivery.id) && delivery.source === 'manual-outlook');
+        formatOf(delivery, delivery.body);
+        if (document.state === 'sent') requireValid(delivery.receipt === 'manual-outlook' && validTime(delivery.finishedAt));
+        else requireValid(delivery.receipt === null && delivery.finishedAt === null);
+      }
+
+      if (document.notes.some(note => removedIds.has(note.id) || removedIds.has(note.replyTo))) {
+        return { ...document, notes: document.notes.filter(note => !removedIds.has(note.id))
+          .map(note => removedIds.has(note.replyTo) ? { ...note, replyTo: null } : note) };
+      }
+      return document;
+    }
+
+    function view(row) {
+      const day = row.document;
+      const closed = day.state === 'sent';
+      const tasks=row.tasks || new Map((day.taskChanges || []).map(({id,task})=>[id,task]));
+      const notes=tasks.size ? day.notes.map(n=>!n.replyTo && tasks.has(n.id)?{...n,task:tasks.get(n.id)}:n) : day.notes;
+      return { ...day, notes, revision: row.revision ?? row.etag, closed, closedAt: closed ? day.delivery.finishedAt : null,
+        closedBy: closed ? day.delivery.requestedBy : null };
+    }
+    function complete(note,series) {
+      if (!note.important && (note.keepUntilRemoved || (series && [...series.values()].some(a=>a.keepUntilRemoved)))) return false;
+      return series?.size===6 || (series?.size===5 && [...series.values()].every(a=>!a.extra && !a.six));
+    }
+
+    function holdsReminder(task) {
+      return task?.holdForReminder===true && !!task.remindAt;
+    }
+    function receipts(day) {
+      return [...(day.carryExtra||[]).map(a=>({...a,extra:true})),...(day.carryAcknowledgments||[])];
+    }
+
+    function references(day) {
+      return day.notes.filter(n=>n.carryFrom && n.carryFrom<day.date).map(({id,carryFrom})=>({id,carryFrom}));
+    }
+    function carryChanges(day) {
+      const members=new Set(), notes=[];
+      for (const note of day.notes) {
+        if (!note.carryForward && !members.has(note.replyTo)) continue;
+        members.add(note.id);
+        if (!note.carryFrom || note.carryFrom===day.date || note.editedOn===day.date)
+          notes.push({...note,carryFrom:note.carryFrom||day.date});
+      }
+      const tasks=(day.taskChanges||[]).filter(t=>members.has(t.id));
+      return {references:references(day),notes,tasks,removed:day.removedNotes || [],seen:receipts(day)};
+    }
+    function recordSeen(slots,ledger,required) {
+      for (const ack of ledger) {
+        if (ack.forEdit!==required.get(ack.id)) continue;
+        if (!slots.has(ack.id)) slots.set(ack.id,new Map());
+        const series=slots.get(ack.id);
+        if (series.has(ack.reader)) requireValid(series.get(ack.reader).byId===ack.byId);
+        else {
+          requireValid(!Array.from(series.values()).some(existing=>existing.byId===ack.byId));
+          requireValid(series.size<6);
+          series.set(ack.reader,ack);
+        }
+      }
+    }
+    function merge(day,history,archive) {
+      const date=day.date;
+      const active=new Map(), slots=new Map(), stopped=new Set(), uncertain=new Set();
+      const tasks=new Map(),heldReminders=new Set();
+      function applyTasks(entries,source) {
+        for (const {id,task,finished,remindAt,held} of entries) {
+          if (!active.has(id)) continue;
+          requireValid(!active.get(id).replyTo);
+          if (source!==date && (finished || task?.finishedAt)) stopped.add(id);
+
+          if (task ? holdsReminder(task) : held) heldReminders.add(id);
+          else heldReminders.delete(id);
+          if (task) tasks.set(id,task);
+
+          else tasks.delete(id);
+        }
+      }
+      const required=new Map(),editions=new Map();
+      function include(note,source) {
+        if (note.carryFrom && note.carryFrom!==source && note.editedOn!==source) return;
+        if (stopped.has(note.id) || stopped.has(note.replyTo)) return;
+        if (note.replyTo && !active.has(note.replyTo)) return;
+        const prior=active.get(note.id);
+        if (note.carryFrom && note.carryFrom!==source) {
+          requireValid(prior && prior.authorId===note.authorId && prior.replyTo===note.replyTo
+            && prior.carryFrom===note.carryFrom && prior.important===note.important && prior.carryForward===note.carryForward);
+        } else requireValid(!prior);
+        if (note.editId) {
+          editions.set(note.id,note.editId);
+          if (note.important && note.carryForward) {
+            required.set(note.id,note.editId);
+            slots.delete(note.id);
+          }
+        }
+        active.set(note.id,note);
+      }
+      function applyStops(removed,historyOnly) {
+        for (const removal of removed) {
+          if (historyOnly && !removal.carryStop && !active.has(removal.id)) continue;
+          for (const id of [removal.id,...removal.replies]) stopped.add(id);
+        }
+        for (const [id,note] of active) {
+          // Kun pc'en kender den autoriserede læserkreds. Bevar mulige afslutninger under Tjek Set.
+          if(note.carryForward && !tasks.get(id)?.finishedAt && !heldReminders.has(id)
+             && (historyOnly || !archive || uncertain.has(id)) && complete(note,slots.get(id))) uncertain.add(id);
+          else uncertain.delete(id);
+          if (stopped.has(id) || stopped.has(note.replyTo)) {
+            active.delete(id);stopped.add(id);
+            tasks.delete(id);
+          }
+        }
+      }
+      function checkLinks(links) {
+        for(const {id,carryFrom} of links)
+          requireValid(stopped.has(id) || active.get(id)?.carryFrom===carryFrom);
+      }
+      for (const change of history.reverse()) {
+        checkLinks(change.references);
+        for (const note of change.notes) include(note,change.date);
+        applyTasks(change.tasks,change.date);
+        recordSeen(slots,change.seen,required);applyStops(change.removed,true);
+      }
+
+      checkLinks(references(day));
+      for (const note of day.notes) include(note,date);
+      applyTasks(day.taskChanges || [],date);
+      recordSeen(slots,receipts(day),required);
+      applyStops(day.removedNotes || [],false);
+      const notes=Array.from(active.values(),note=>note.carryForward
+        ? {...note,reviewReceipts:uncertain.has(note.id),carrySeen:[...(slots.get(note.id)?.keys()||[])]} : note);
+      return view({document:{...day,notes},tasks});
+    }
+    return {checked,empty,view,merge,carryChanges,validDate};
+  }
+const workSite='https://vipvikaraps.sharepoint.com/sites/Vikarkonsulenter';
+const freeList='https://ajourcare.temponizer.dk/index.php?page=freevagter';
+function atWorkSite(){
+  if(window.top!==window.self)return false;
+  const u=new URL(location.href);
+  if(u.origin!==new URL(workSite).origin)return false;
+  return /^\/sites\/Vikarkonsulenter(?:\/|\/SitePages\/[^/]*\.aspx|\/Lists\/TemponizerOverlevering\/AllItems\.aspx)?$/i.test(u.pathname);
+}
+async function loadDay(signal,requested,previous){
+  const valid=condition=>{if(!condition)throw Error('invalid')};
+  const source=createDayReader();
+  const api=workSite+'/_api/web/';
+  const list="lists/getbytitle('TemponizerOverlevering')/";
+  const where=list+'items?';
+  const dateField=list+"fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed";
+  const noteField=list+"fields/getbyinternalnameortitle('Notat')?$select=TypeAsString,RichText,AppendOnly";
+  async function get(suffix){
+    valid(atWorkSite() && !signal.aborted && (suffix===dateField||suffix===noteField||suffix.startsWith(where)||suffix==='currentuser?$select=Id,Title,PrincipalType'));
+    const target=api+suffix;
+    const r=await fetch(target,{method:'GET',mode:'same-origin',credentials:'same-origin',redirect:'error',
+      cache:'no-store',signal,headers:{Accept:'application/json;odata=verbose'}});
+    if([401,403].includes(r.status))throw Error('denied');
+    if([429,503].includes(r.status))throw Error('busy');
+    valid(r.status===200 && !r.headers.has('content-range') && !r.redirected && r.url===new URL(target).href && atWorkSite() && !signal.aborted &&
+      /^application\/json\b/i.test(r.headers.get('content-type')||''));
+    const json=await r.json();
+    valid(json?.d && Object.keys(json).length===1 && !signal.aborted);
+    return {value:json.d,stamp:Date.parse(r.headers.get('date')||'')};
+  }
+  async function identity(){
+    const {value:v,stamp}=await get('currentuser?$select=Id,Title,PrincipalType');
+    valid(Number.isSafeInteger(v.Id)&&v.Id>0&&v.PrincipalType===1&&typeof v.Title==='string'&&v.Title.trim()&&Number.isFinite(stamp));
+    const workday=handoverWorkDate(stamp);
+    valid(source.validDate(workday));
+    return {id:v.Id,name:v.Title.trim(),workday,stamp};
+  }
+  const who=await identity();
+  if(previous&&(previous.id!==who.id||previous.name!==who.name))throw Error('switch');
+  const date=requested||who.workday;
+  valid(source.validDate(date)&&date<=who.workday);
+  const title=(await get(dateField)).value;
+  valid(title.EnforceUniqueValues===true&&title.Indexed===true);
+  const note=(await get(noteField)).value;
+  valid(note.TypeAsString==='Note'&&note.RichText===false&&note.AppendOnly===false);
+  async function rows(filter,top,meta=false){
+    const args=where+'$select=Id,Title'+(meta?'':',Notat')+'&$orderby=Title%20desc&$top='+top+'&$filter='+encodeURIComponent(filter);
+    const {value:page}=await get(args);
+    const values=page.results;
+    valid(Array.isArray(values)&&values.length<=top&&!('value' in page));
+    for(const key of ['__count','@odata.count','odata.count'])if(Object.hasOwn(page,key))valid(Number(page[key])===values.length);
+    const more=['__next','odata.nextLink','@odata.nextLink'].some(k=>Object.hasOwn(page,k));
+    if(more)valid(top===50&&values.length===50);
+    const entries=values.map(v=>{
+      const tag=v?.__metadata?.etag;
+      valid(Number.isSafeInteger(v.Id)&&v.Id>0&&source.validDate(v.Title)&&typeof tag==='string'&&/^(?:W\/)?"[^"\r\n]+"$/.test(tag));
+      return {id:v.Id,date:v.Title,tag,day:meta?null:source.checked(JSON.parse(v.Notat),v.Title)};
+    });
+    return {entries,more};
+  }
+  const todayFilter="Title eq '"+date+"'";
+  const {entries:today}=await rows(todayFilter,2);
+  valid(today.length<=1&&today.every(r=>r.date===date));
+  const day=today[0]?.day||source.empty(date);
+  const history=[],versions=[],ids=new Set(today.map(r=>r.id));
+  const same=(a,b)=>a.length===b.length && a.every((r,i)=>r.id===b[i].id&&r.tag===b[i].tag&&r.date===b[i].date);
+  if(day.state==='open'){
+    let cursor=date;
+    for(;;){
+      valid(versions.length<100);
+      const filter="Title lt '"+cursor+"'";
+      const {entries:chunk,more}=await rows(filter,50);
+      if(versions.at(-1)?.more)valid(chunk.length>0);
+      versions.push({filter,more,entries:chunk.map(({id,date,tag})=>({id,date,tag}))});
+      for(const r of chunk){
+        valid(r.date<cursor&&!ids.has(r.id));
+        ids.add(r.id);cursor=r.date;
+        const delta=source.carryChanges(r.day);
+        if(delta.references.length||delta.notes.length||delta.seen.length||delta.removed.length||delta.tasks.length)history.push({...delta,date:r.date});
+      }
+      if(chunk.length<50)break;
+    }
+  }
+  for(const v of versions){
+    const confirm=await rows(v.filter,50,true);
+    if(v.more!==confirm.more||!same(v.entries,confirm.entries))throw Error('changed');
+  }
+  if(!same(today,(await rows(todayFilter,2,true)).entries))throw Error('changed');
+  const after=await identity();
+  if(who.id!==after.id||who.name!==after.name||who.workday!==after.workday)throw Error('switch');
+  valid(atWorkSite()&&!signal.aborted);
+  const result=day.state==='open'?source.merge(day,history,date<who.workday):source.view({document:day});
+  const parents=new Set(result.notes.filter(n=>!n.replyTo).map(n=>n.id));
+  for(const n of result.notes)if(n.replyTo){
+    let curr=n,depth=0;
+    while(curr.replyTo){valid(++depth<=result.notes.length);curr=result.notes.find(p=>p.id===curr.replyTo);valid(curr)}
+    valid(parents.has(curr.id));
+  }
+  return {day:result,who:after,stored:today.length===1};
+}
+function handoverPanel({el,button,screenView,alert,dialog,close}){
+  let pending=null,shown=null,filter='Åbne',query='',life,accountLock=null;
+  const stamp=t=>new Date(t).toLocaleString('da-DK',{timeZone:'Europe/Copenhagen',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+  const dk=d=>d.split('-').reverse().join('.');
+  const plus=(d,step)=>new Date(Date.parse(d+'T12:00:00Z')+step*86400000).toISOString().slice(0,10);
+  const end=(resetAccount=true)=>{
+    if(resetAccount)accountLock=null;
+    pending?.abort();pending=null;clearTimeout(life);
+    shown=null;filter='Åbne';query='';
+  };
+  function textOf(n){
+    const value=el('div','bodytext');
+    let offset=0;
+    for(const [a,b,mask] of n.format||[]){
+      value.append(document.createTextNode(n.text.slice(offset,a)));
+      const span=el('span','',n.text.slice(a,b));
+      if(mask&1)span.style.fontWeight='700';
+      if(mask&2)span.style.fontStyle='italic';
+      if(mask&4)span.style.color='#075094';
+      if(mask&8)span.style.backgroundColor='#fff0a1';
+      value.append(span);offset=b;
+    }
+    value.append(document.createTextNode(n.text.slice(offset)));
+    return value;
+  }
+  async function load(date){
+    end(false);
+    const area=screenView('Overlevering');
+    const info=alert('Henter arbejdsdag og videreførte hændelser fra SharePoint …');
+    area.append(info);
+    const ctrl=new AbortController();pending=ctrl;
+    const timeout=setTimeout(()=>ctrl.abort(),45000);
+    try{
+      const data=await loadDay(ctrl.signal,date,accountLock);
+      if(ctrl!==pending||!dialog.open||document.hidden||!atWorkSite())return;
+      if(ctrl.signal.aborted)throw Error('timeout');
+      shown=data;accountLock={id:data.who.id,name:data.who.name};
+      draw();
+      const until=10*60*1000,now=data.who.stamp;
+      let delay=until;
+      if(handoverWorkDate(now+until)!==data.who.workday){
+        delay=60000-now%60000;
+        while(delay<until&&handoverWorkDate(now+delay)===data.who.workday)delay+=60000;
+      }
+      life=setTimeout(close,Math.max(1,delay-1000));
+    }catch(error){
+      if(ctrl!==pending||!dialog.open)return;
+      shown=null;
+      const messages={
+        denied:'Microsoft 365 afviste adgang. Kontrollér din arbejdskonto og dine SharePoint-rettigheder.',
+        busy:'SharePoint er optaget. Prøv senere.',
+        switch:'Konto eller arbejdsdag skiftede. Luk og åbn overleveringen igen.',
+        changed:'Overleveringen blev ændret under læsning og kunne ikke vises sikkert. Hent den igen.'
+      };
+      const box=screenView('Overlevering');
+      box.append(alert(messages[error.message]||'Kunne ikke hente en sikker, samlet visning. Log ind med din arbejdskonto i Safari, og prøv igen.'));
+      if(error.message!=='switch')box.append(button('Hent igen',()=>load(date),'secondary'));
+      box.dataset.result='error';
+    }finally{
+      clearTimeout(timeout);
+      if(ctrl===pending)pending=null;
+    }
+  }
+  function mail(){
+    const area=screenView('Mailtekst',draw),day=shown.day;
+    const saved=day.delivery||day.savedMail;
+    area.append(el('div','context',dk(day.date)+' · '+(day.state==='sent'?'Registreret sendt':day.state==='outlook'?'Outlook-kladde':'Gemt udkast')));
+    if(!saved){area.append(alert('Der er ingen gemt mailtekst for denne dag.'));return}
+    const panel=el('article','event');
+    panel.append(el('strong','customer',saved.subject),el('div','meta',stamp(saved.savedAt||saved.requestedAt)),el('p','bodytext',saved.body));
+    area.append(alert('Arkiveret tekst. Senere ændringer kan mangle. Levering er ikke bekræftet her.'),panel);
+  }
+  function draw(){
+    const {day,who,stored}=shown;
+    const area=screenView('Overlevering');
+    const title=el('div','between');
+    const date=el('input','calendarDate');
+    date.type='date';date.max=who.workday;date.value=day.date;date.setAttribute('aria-label','Vælg arbejdsdag');
+    const go=button('Vis dag',()=>{if(date.value && date.value<=who.workday && date.checkValidity())load(date.value)},'link');
+    go.disabled=true;
+    const validate=()=>{go.disabled=!(date.value && date.value<=who.workday && date.value!==day.date && date.checkValidity())};
+    date.addEventListener('change',validate);date.addEventListener('input',validate);
+    title.append(date,go,button('Opdatér',()=>load(day.date===who.workday?undefined:day.date),'link'));
+    const controls=el('div','days');
+    const next=button('Næste dag',()=>load(plus(day.date,1)),'plainDay');
+    next.disabled=day.date>=who.workday;
+    controls.append(button('Forrige dag',()=>load(plus(day.date,-1)),'plainDay'),button('I dag',()=>load(),'plainDay'),next);
+    const account=el('div','meta',who.name+' · Hentet '+stamp(who.stamp));
+    const selected=el('strong','customer',dk(day.date)+(day.date===who.workday?' · I dag':' · Arkiv'));
+    const links=el('div','between');
+    links.append(button('Mailtekst',mail,'link'),button('Ledige vagter',()=>switchPage(freeList),'link'));
+    area.append(account,selected,title,controls,links);
+    if(!stored)area.append(el('div','notice','Ingen gemt dagsrække. Eventuelle videreførte hændelser vises nedenfor.'));
+    if(day.state!=='open')area.append(alert(day.closed?'Dagen er afsluttet. Du ser den gemte version.':'Der er åbnet en Outlook-kladde. Du ser den gemte version.'));
+    const bar=el('input','lookup');
+    bar.type='search';bar.placeholder='Søg i hændelser og opfølgninger';bar.setAttribute('aria-label',bar.placeholder);bar.value=query;
+    bar.autocomplete='off';bar.spellcheck=false;
+    const controls2=el('div','dayFilters'),results=el('div','people');
+    const items=new Map(),threads=[];
+    for(const n of day.notes){
+      if(!n.replyTo){
+        const thread={root:n,replies:[]};threads.push(thread);items.set(n.id,thread);
+      }else{
+        const thread=items.get(n.replyTo);thread.replies.push(n);items.set(n.id,thread);
+      }
+    }
+    function render(){
+      const term=query.trim().toLocaleLowerCase('da');
+      const matches=threads.filter(({root:n,replies})=>{
+        const task=n.task||{};
+        if(Boolean(n.reviewReceipts)!==(filter==='Tjek Set'))return false;
+        if(Boolean(task.finishedAt)!==(filter==='Afsluttede'))return false;
+        if(filter==='Vigtige'&&!n.important)return false;
+        if(filter==='Påmindelser'&&!task.remindAt)return false;
+        if(filter==='Videreførte'&&!(n.carryFrom&&n.carryFrom<day.date))return false;
+        if(filter==='Uden ansvarlig'&&task.ownerId)return false;
+        return [n,...replies].some(x=>(x.text+' '+x.author+' '+(x.task?.ownerName||'')).toLocaleLowerCase('da').includes(term));
+      });
+      for(const btn of controls2.children)btn.setAttribute('aria-pressed',String(btn.textContent===filter));
+      results.replaceChildren();
+      results.append(el('div','caption',matches.length+' vist'+(matches.length===1?' hændelse':'e hændelser')+' · '+filter));
+      for(const {root:n,replies} of matches.reverse()){
+        const event=el('article','event'),tags=el('div','chips'),task=n.task||{};
+        if(n.reviewReceipts)tags.append(el('span','badge','Tjek kvitteringer på pc'));
+        if(n.important)tags.append(el('span','markImportant','Vigtigt'));
+        if(n.carryFrom && n.carryFrom<day.date)tags.append(el('span','badge','Fra '+dk(n.carryFrom)));
+        if(task.finishedAt)tags.append(el('span','badge','Afsluttet'));
+        event.append(tags,el('strong','customer',n.author),el('span','meta',stamp(n.createdAt)+(n.editedAt?' · Rettet '+stamp(n.editedAt):'')),textOf(n));
+        if(task.remindAt)event.append(el('div','reminder',(day.date===who.workday && !task.finishedAt && Date.parse(task.remindAt)<=who.stamp?'Forfalden · ':'Påmindelse · ')+stamp(task.remindAt)));
+        if(task.ownerName)event.append(el('div','positive','Ansvarlig · '+task.ownerName));
+        if(task.finishedAt)event.append(el('div','meta','Afsluttet af '+task.finishedBy+' · '+stamp(task.finishedAt)));
+        if(n.carryForward)event.append(el('div','meta','Set · '+(n.carrySeen?.length?n.carrySeen.join(', '):'Ingen gemt kvittering')));
+        for(const reply of replies){
+          const line=el('div','reply');
+          line.append(el('strong','',reply.author),el('div','meta',stamp(reply.createdAt)+(reply.editedAt?' · Rettet '+stamp(reply.editedAt):'')),textOf(reply));event.append(line);
+        }
+        results.append(event);
+      }
+      if(!matches.length)results.append(el('div','notice','Ingen viste hændelser matcher dit valg.'));
+    }
+    for(const value of ['Åbne','Vigtige','Afsluttede','Påmindelser','Videreførte','Uden ansvarlig']){
+      controls2.append(button(value,()=>{filter=value;render()},'plainDay'));
+    }
+    const uncertain=threads.filter(t=>t.root.reviewReceipts).length;
+    if(uncertain){
+      const check=button('Tjek Set',()=>{filter='Tjek Set';render()},'plainDay');
+      controls2.append(check);
+      const note=el('span','meta',uncertain+' med mulig fuld kvittering. Tjek på pc.');
+      note.style.gridColumn='span 2';controls2.append(note);
+    }
+    bar.addEventListener('input',()=>{query=bar.value;render()});
+    const note=el('details','fold');
+    note.append(el('summary','','Om denne visning'),el('p','notice','Arbejdsdagen skifter kl. 01 dansk tid. Kun gemte Set-kvitteringer vises. Forfatterens automatiske kvittering kan mangle, så en hændelse kan stå længere her end på pc. Tjek Set viser mulige afslutninger. Kun pc’en kontrollerer læserkredsen. Læsning kvitterer ikke. Visningen lukker efter 10 minutter.'));
+    area.append(bar,controls2,note,results);
+    render();area.dataset.result='ok';
+  }
+  return {load,end};
+}
 const initialUrl=location.href;
 const finding=new URL(initialUrl).searchParams.get('page')==='findvikar';
 function rightPage() {
@@ -343,12 +1033,17 @@ function visibleJob(){
   const table=cells[0].closest('table');
   if(!table)return null;
   const map=new Map();
-  const allowed=['Bestillings nr:','Kunde navn:','Dato:','Tidspunkt:','Uddannelse:','Kompetencer:','Indlagt pause:','Antal timer:','Kurser & attester:','Info til booker:'];
+  const allowed=['Bestillings nr:','Kunde navn:','Dato:','Tidspunkt:','Uddannelse:','Kompetencer:','Indlagt pause:','Antal timer:','Kurser & attester:','Adresse:','Postnr/By:','Info til booker:','Kommentar fra kunden:','Intern kommentar:','Vagthændelser:'];
+  const detail=/^Info til vikar( i besked)?:\s*\((Før|Efter) booking\)$/i;
   for(const row of table.rows)for(const cell of row.cells){
-    const key=cell.innerText.trim();
-    if(!allowed.includes(key)||label(cell)!==key)continue;
-    if(map.has(key))return null;
-    map.set(key,label(cell.nextElementSibling));
+    const key=cell.innerText.trim().replace(/\s+/g,' ');
+    if((!allowed.includes(key)&&!detail.test(key))||label(cell)!==key)continue;
+    if(map.has(key)){
+      if(allowed.slice(0,5).includes(key))return null;
+      map.set(key,'');continue;
+    }
+    const value=label(cell.nextElementSibling);
+    map.set(key,allowed.includes(value)?'':value);
   }
   const [order,customer,date,time,role]=allowed.map(k=>map.get(k));
   if(order!==new URL(location.href).searchParams.get('vagt_avail_id')||!date||!time||!customer||!role)return null;
@@ -356,7 +1051,10 @@ function visibleJob(){
   if(active.length!==1)return null;
   const category=label(active[0]);
   if(!/^(Matcher|Opdateret|Ikke opdateret|Frasorteret indst\.|Resten|Kandidater)(\s*-\s*Andre udd\.)?\s*(\(\d+\))?$/i.test(category))return null;
-  return {order,customer,date,time,role,category,extra:allowed.slice(5).map(k=>[k.slice(0,-1),map.get(k)||'Ikke aflæst'])};
+  const extra=allowed.slice(5).filter(k=>map.has(k)||k==='Info til booker:').map(k=>[k.slice(0,-1),map.get(k)||'Ikke aflæst']);
+  for(const [key,value] of map)if(detail.test(key)&&value)extra.push([key.replace(':',''),value]);
+  const tabs=categories().map(t=>label(t)).filter(t=>/^(Matcher|Opdateret|Ikke opdateret|Frasorteret indst\.|Resten|Kandidater)(\s*-\s*Andre udd\.)?\s*(\(\d+\))?$/i.test(t));
+  return {order,customer,date,time,role,category,tabs,extra};
 }
 function categories(){
   return [...document.querySelectorAll('.worker-tab')].filter(visible);
@@ -499,6 +1197,16 @@ function mark(item) {
   clearHighlight=clear;
   return true;
 }
-if (rightPage() && typeof HTMLDialogElement!=='undefined' && HTMLDialogElement.prototype.showModal)
-  mount({read,finding,mark,openWorkers,showCategories});
+function switchPage(url){
+  if(url!==freeList && url!==workSite+'/')return;
+  location.assign(url);
+}
+if (typeof HTMLDialogElement!=='undefined' && HTMLDialogElement.prototype.showModal && window.self===window.top){
+  if(rightPage())mount({read,finding,mark,openWorkers,showCategories});
+  else if(atWorkSite())mount({handover:true});
+  else if(location.origin==='https://ajourcare.temponizer.dk' && ['/','/index.php'].includes(location.pathname) && !location.search &&
+    document.querySelector('#aktivitet_idag, #themaincontent .dashboard_content_inner') && !document.querySelector('input[type="password"]')){
+    mount({home:true,read:()=>({items:[],partial:false})});
+  }
+}
 })();
