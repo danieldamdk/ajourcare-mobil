@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AjourCare Mobil · Læsevisning
 // @namespace    dk.ajourcare.mobil.local
-// @version      0.6.0
+// @version      0.6.1
 // @description  Læsevisning af vagter, vikarer og overlevering i egen SharePoint-session.
 // @match        https://ajourcare.temponizer.dk/
 // @match        https://ajourcare.temponizer.dk/index.php
@@ -168,7 +168,7 @@ function mount(source) {
       brand.prepend(icon('heart'));
       strip.append(brand);
     }
-    strip.append(el('span','flag',demo?'Fiktive data':'Læs · 0.6.0'),
+    strip.append(el('span','flag',demo?'Fiktive data':'Læs · 0.6.1'),
       demo ? button('Nulstil demo',()=>{source.reset(); reset(); list('Demoen er nulstillet.')},'plain small') : button(embedded&&!back?'Tilbage':'Luk',close,'plain'));
     title=el('h1','',heading);
     title.tabIndex=-1;
@@ -188,11 +188,12 @@ function mount(source) {
     title.focus({preventScroll:true});
     return main;
   }
-  const interestText=n=>n===null?'Interesse ukendt':n===1?'1 interesseret':n+' interesserede';
+  const interestText=n=>n===1?'1 interesseret':n+' interesserede';
   function interestHeader(s,canOpen){
     const top=el('span','between');
     top.append(el('span','date',s.date));
-    const text=s.kind==='multi'&&s.count!==null?s.count+(s.count===1?' markering':' markeringer'):interestText(s.count);
+    if(!Number.isSafeInteger(s.count)||s.count<0)return top;
+    const text=s.kind==='multi'?s.count+(s.count===1?' markering':' markeringer'):interestText(s.count);
     if(canOpen){
       const jump=button(text,e=>showInterests(s,e),'interestJump');
       jump.append(icon('arrow'));
@@ -1097,7 +1098,7 @@ function handoverPanel({el,button,screenView,alert,dialog,close,inside}){
       const box=screenView('Overlevering');
       box.append(alert(ctrl.signal.aborted?'Overlevering tog mere end 45 sekunder. Prøv senere.':
         messages[error.message]||'Kunne ikke hente en samlet visning. Kontrollér din arbejdskonto i Safari, og prøv igen.'),
-        el('div','meta','Stoppet ved '+stage+' · 0.6.0'));
+        el('div','meta','Stoppet ved '+stage+' · 0.6.1'));
       if(!['switch','busy'].includes(error.message))box.append(button('Hent igen',()=>load(date),inside?'primary':'secondary'));
       if(inside){
         if(!['busy','switch'].includes(error.message))box.append(
