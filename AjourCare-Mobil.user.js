@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AjourCare Mobil · Læsevisning
 // @namespace    dk.ajourcare.mobil.local
-// @version      0.4.0
+// @version      0.5.0
 // @description  Læsevisning af vagter, vikarer og overlevering i egen SharePoint-session.
 // @match        https://ajourcare.temponizer.dk/
 // @match        https://ajourcare.temponizer.dk/index.php
@@ -16,6 +16,9 @@
 // @match        https://ajourcare.temponizer.dk/?page=findvikar&*
 // @match        https://ajourcare.temponizer.dk/index.php?vagt_avail_id=*&page=findvikar*
 // @match        https://ajourcare.temponizer.dk/?vagt_avail_id=*&page=findvikar*
+// @sandbox      DOM
+// @connect      vipvikaraps.sharepoint.com
+// @grant        GM_xmlhttpRequest
 // @grant        GM_getTab
 // @grant        GM_saveTab
 // @run-at       document-idle
@@ -26,7 +29,9 @@
 (() => {
 'use strict';
 function mount(source) {
-  if (!document.body || document.querySelector('ac-mobil-pilot') || !window.HTMLDialogElement) return;
+  const embedded=Boolean(source.embedded);
+  const tag=embedded?'ac-mobil-overlevering':'ac-mobil-pilot';
+  if (!document.body || document.querySelector(tag) || !window.HTMLDialogElement) return;
   const demo=Boolean(source.demo);
   const el=(tag,cls='',text='')=>{
     const node=document.createElement(tag);
@@ -37,7 +42,7 @@ function mount(source) {
   const button=(name,fn,cls='')=>{
     const btn=el('button',cls,name);
     btn.type='button';
-    btn.addEventListener('click',fn);
+    btn.addEventListener('click',e=>{if(!embedded||e.isTrusted)fn(e)});
     return btn;
   };
   const icon=id=>{
@@ -57,19 +62,43 @@ function mount(source) {
     svg.append(path);
     return svg;
   };
-  const host=el('ac-mobil-pilot');
-  const root=host.attachShadow({mode:'open'});
+  const host=el(tag);
+  const root=host.attachShadow({mode:embedded?'closed':'open'});
   const dialog=el('dialog');
   dialog.setAttribute('aria-label',demo?'AjourCare mobil, fiktive data':source.handover?'Overlevering i SharePoint':'Mobilvisning af Temponizer');
   const launcher=button(demo?'Åbn demo':source.handover?'Overlevering':'Mobilvisning',e=>{if(demo||e.isTrusted)open()},'launch');
   const style=el('style','',css);
-  root.append(style,launcher,dialog);
+  if(embedded)root.append(style,dialog);else root.append(style,launcher,dialog);
   for(const name of ['keydown','keyup','keypress','input','change','click','pointerdown','pointerup','submit']) {
     root.addEventListener(name,e=>e.stopPropagation());
   }
   document.body.append(host);
   const workers=!!source.finding;
-  const transfer=source.handover?handoverPanel({el,button,screenView,alert:t=>alert(t),dialog,close}):null;
+  const inside=embedded?()=>host.isConnected&&dialog.open&&source.parentOpen()&&officePage():null;
+  const transfer=source.handover?handoverPanel({el,button,screenView,alert:t=>alert(t),dialog,close,inside}):null;
+  let leavePanel=null;
+  function showTransfer(event){
+    if(!event?.isTrusted||event.currentTarget?.closest('dialog')!==dialog||!dialog.open||
+       embedded||demo||leavePanel)return;
+    const start=location.href;
+    const evidence=snapshot?.evidence;
+    const validParent=()=>dialog.open&&host.isConnected&&location.href===start&&officePage()&&
+      evidence?.isConnected&&visible(evidence);
+    if(!validParent()){close();return}
+    const position=main.scrollTop;
+    leavePanel=mount({handover:true,embedded:true,arrived:true,
+      parentOpen:validParent,
+      onExit:()=>{
+        leavePanel=null;
+        if(!dialog.open)return;
+        if(!validParent()){close();return}
+        if(source.home)return;
+        const refreshed=source.read();
+        if(!refreshed.evidence){close();return}
+        if(workers&&refreshed.job?.category!==snapshot?.job?.category)clearOptions();
+        snapshot=refreshed;list();main.scrollTop=position;
+      }});
+  }
   let filter='Alle', query='', snapshot, main, title, offset=0;
   let features,guard;
   let distance='',profession='',sort='',panelOpen=false;
@@ -91,12 +120,12 @@ function mount(source) {
     }
   }
   function open(){
-    if (dialog.open) return;
+    if(dialog.open||(!demo&&!transfer&&!officePage()))return;
     scale();
-    if(transfer&&!atWorkSite())return;
+    if(transfer&&!(embedded?officePage():atWorkSite()))return;
     if(!demo){
       const start=location.href;
-      guard=setInterval(()=>{if(!host.isConnected || !dialog.open || location.href!==start || document.hidden)close()},240);
+      guard=setInterval(()=>{if(!host.isConnected || !dialog.open || location.href!==start || document.hidden || (!transfer&&!officePage()) || (inside&&!inside()))close()},240);
     }
     if(transfer){
       dialog.showModal();
@@ -109,10 +138,19 @@ function mount(source) {
   }
   function close(){
     clearInterval(guard);
-    transfer?.end();clearOptions();
     if(dialog.open) dialog.close();
+    leavePanel?.();leavePanel=null;
+    transfer?.end();clearOptions();
     dialog.replaceChildren();
     snapshot=null; main=null; title=null; query=''; offset=0;
+    if(embedded){
+      window.removeEventListener('resize',scale);
+      window.removeEventListener('pagehide',close);
+      window.removeEventListener('popstate',close);
+      window.removeEventListener('hashchange',close);
+      document.removeEventListener('visibilitychange',hidePanel);
+      host.remove();source.onExit();
+    }
   }
   function screenView(heading,back,active='Vagter') {
     const head=el('header');
@@ -127,8 +165,8 @@ function mount(source) {
       brand.prepend(icon('heart'));
       strip.append(brand);
     }
-    strip.append(el('span','flag',demo?'Fiktive data':'Læs · 0.4.0'),
-      demo ? button('Nulstil demo',()=>{source.reset(); reset(); list('Demoen er nulstillet.')},'plain small') : button('Luk',close,'plain'));
+    strip.append(el('span','flag',demo?'Fiktive data':'Læs · 0.5.0'),
+      demo ? button('Nulstil demo',()=>{source.reset(); reset(); list('Demoen er nulstillet.')},'plain small') : button(embedded&&!back?'Tilbage':'Luk',close,'plain'));
     title=el('h1','',heading);
     title.tabIndex=-1;
     head.append(strip,title);
@@ -219,14 +257,14 @@ function mount(source) {
     const area=screenView(source.home?'Overblik':workers?'Find vikar':'Ledige vagter');
     if(source.home){
       area.append(button('Ledige vagter',e=>switchPage(freeList,e),'primary'),
-        button('Overlevering',e=>switchPage(workSite+'/',e),'secondary'),
-        el('p','muted','Overlevering åbner i SharePoint med din arbejdskonto. Læsning kvitterer ikke som Set.'));
+        button('Overlevering',showTransfer,'secondary'),
+        el('p','muted','Overlevering vises her med din arbejdskonto. Læsning kvitterer ikke som Set.'));
       return;
     }
-    if(!demo){
+    if(!demo&&snapshot.evidence){
       const nav=el('nav');
       if(workers)nav.append(button('Ledige vagter',e=>switchPage(freeList,e),'tab'));
-      const transferLink=button('Overlevering',e=>switchPage(workSite+'/',e),'tab');
+      const transferLink=button('Overlevering',showTransfer,'tab');
       transferLink.prepend(icon('chat'));
       nav.append(transferLink);dialog.append(nav);
     }
@@ -351,8 +389,9 @@ function mount(source) {
   }
   if(demo) features=source.demo({el,button,icon,screenView,details,card,alert,reset,list});
   dialog.addEventListener('cancel',e=>{e.preventDefault(); if(!demo) close();else list()});
+  function hidePanel(){if(document.hidden)close()}
   if(!demo) {
-    document.addEventListener('visibilitychange',()=>{if(document.hidden)close()});
+    document.addEventListener('visibilitychange',hidePanel);
     window.addEventListener('pagehide',close);
     window.addEventListener('popstate',close);
     window.addEventListener('hashchange',close);
@@ -360,6 +399,7 @@ function mount(source) {
   window.addEventListener('resize',scale);
   scale();
   if(demo||source.arrived)open();
+  if(embedded)return close;
 }
 const css=":host {\n  all: initial; --ink: #122e45; --navy:#102e48; --paper:#f0f4f7; --muted:#506479;\n  --line:#d5dfe6; --accent:#00665f; --green:#d8f3eb; --red:#ff8286;\n  color-scheme:light; font:16px/1.4 -apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;\n  color:var(--ink); text-align:left; direction:ltr;\n}\n*, *::before,*::after {box-sizing:border-box}\nbutton,input,textarea {font:inherit;color:inherit; border:0; border-radius:0; margin:0; padding:0;background:none}\nbutton {cursor:pointer;touch-action:manipulation;min-height:44px;font-weight:650}\nbutton:active {filter:brightness(.93)}\nbutton:disabled {background:#d9e3e7;color:#485d6d;cursor:default}\nbutton:focus-visible, input:focus-visible, textarea:focus-visible {outline:3px solid #2281c8; outline-offset:2px}\nheader button:focus-visible {outline-color:#fff;outline-offset:-3px}\nsvg {width:21px;height:21px;stroke:currentColor;stroke-width:1.9;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}\n.launch {position:fixed;left:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:2147483645;\n  background:var(--navy);color:white;padding:10px 16px;border:2px solid white;box-shadow:0 2px 6px #102e4826;border-radius:12px;zoom:var(--mag,1)}\n:host(:has(dialog[open])) .launch {display:none}\ndialog {padding:0;border:0;position:fixed;inset:0;margin:auto;max-height:none;max-width:none;overflow:hidden;\n  width:min(calc(var(--frameWidth,100vw) / var(--mag,1)),540px);height:min(calc(100vh / var(--mag,1)),960px);height:min(calc(var(--frameHeight,100dvh) / var(--mag,1)),960px);\n  color:var(--ink);background:var(--paper);zoom:var(--mag,1);font:inherit;overscroll-behavior:contain}\ndialog[open] {display:flex;flex-direction:column}\ndialog::backdrop {background:#102e4861}\nheader {flex:none;background:var(--navy);color:white;padding:calc(6px + env(safe-area-inset-top)) 16px 16px}\n.flex,.brand,.between,.plain,.search,.row,.person,.thread,nav,.tab,.filters,.time {display:flex;align-items:center}\n.flex {gap:8px;justify-content:space-between}\n.brand {font-size:19px;font-weight:750;letter-spacing:-.7px}\n.brand svg {color:var(--red);margin-right:6px;width:25px;height:25px}\n.brand span {color:#b4e8dd}\n.flag {font-size:12px;color:#c5f6ea;font-weight:600;white-space:nowrap;margin-right:auto}\n.plain {gap:5px;font-size:15px;justify-content:center;min-width:44px}\n.small {font-size:13px;font-weight:550;color:#e3eaf0}\nh1 {font-size:28px;line-height:1.16;letter-spacing:-.7px;outline:none;margin:5px 0 0;overflow-wrap:anywhere}\nh2 {font-size:20px;letter-spacing:-.4px;margin:20px 0 10px}\nmain {padding:16px 14px calc(18px + env(safe-area-inset-bottom));overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;overflow-wrap:anywhere}\nmain:has(+nav) {padding-bottom:18px}\n.between {justify-content:space-between;gap:6px;flex-wrap:wrap}\n.info {margin:-8px 0 6px;font-size:13px;color:var(--muted)}\n.search,.lookup,textarea {width:100%;background:#fff;border:1px solid #c2d0db;border-radius:10px;padding:0 12px;min-height:46px}\n.search {gap:8px;color:var(--muted)}\n.search input {width:100%;min-width:0;color:var(--ink);height:44px}\n.search input:focus {outline:0}\n.search:focus-within {outline:2px solid #2281c8;outline-offset:1px}\n::placeholder {color:#5d7180;opacity:1}\n.filters {display:grid;grid-template-columns: .65fr 1.3fr 1.15fr;padding:3px;margin:12px 0 0;background:#dfe7ed;border-radius:10px}\n.filters:empty {display:none}\n.filters button {font-size:14px;font-weight:600;color:#445969;padding:0 3px;border-radius:8px}\n.filters button[aria-pressed=true] {background:white;color:var(--ink);box-shadow:0 1px 3px #102e4822}\n.caption {color:var(--muted);font-size:14px;font-weight:600;margin:14px 2px 10px}\n.row,.person,.thread,main>.card {background:white;width:100%;border:1px solid var(--line);border-radius:12px;text-align:left;padding:14px;margin:0 0 10px;gap:8px;font-weight:400}\n.row>svg,.person>svg,.thread>svg {margin-left:auto;color:#63788b;width:18px}\n.card,.lines {min-width:0;display:block;flex:1}\n.time {font-size:22px;gap:8px;line-height:1.2;font-weight:700;letter-spacing:-.5px;margin:5px 0 8px;flex-wrap:wrap;font-variant-numeric:tabular-nums}\n.customer,.meta {display:block}\n.customer {font-weight:650;font-size:16px}\n.date {font-size:14px;color:#40586b;font-weight:600}\n.meta {color:var(--muted);font-size:14px;line-height:1.4;margin-top:3px}\n.badge,.group {font-weight:650;font-size:12px;letter-spacing:0;padding:4px 8px;border-radius:6px;background:#ecf0f3;color:#4a6070}\n.yes {background:var(--green);color:#00604f}\n.group {background:#fff1ce;color:#774907}\n.note {font-size:15px;color:#65420a;border-left:3px solid #c98100;padding:12px;background:#fff2cf;margin:4px 0 12px;border-radius:4px}\n.muted,.context {line-height:1.5;color:var(--muted);font-size:15px;margin:12px 0}\n.context {font-weight:600;margin:0}\n.primary,.secondary {width:100%;border-radius:10px;min-height:50px;padding:12px;background:var(--accent);color:white;margin:6px 0}\n.secondary {background:#fff;color:var(--accent);border:1px solid var(--accent)}\n.link {color:var(--accent);font-size:14px}\nnav {flex:none;justify-content:space-around;background:white;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}\n.tab {color:#556879;position:relative;gap:8px;justify-content:center;min-height:58px;flex:1;font-size:15px}\n.tab[aria-current] {color:var(--accent)}\n.tab[aria-current]::before {position:absolute;content:\"\";height:3px;top:0;width:68px;background:currentColor}\n.people {margin-top:12px}\n.avatar {display:grid;place-items:center;min-width:44px;height:44px;background:#dfedf6;color:#244864;font-weight:700;border-radius:50%;font-size:15px}\n.person,.thread {gap:12px;padding:12px}\n.thread .meta {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.messages {display:flex;flex-direction:column;gap:12px;padding:8px 0}\n.bubble {padding:12px 14px;border:1px solid var(--line);background:white;max-width:90%;border-radius:12px 12px 12px 2px;align-self:start;white-space:pre-wrap}\n.bubble strong {font-size:13px;color:var(--muted);display:block;margin-bottom:4px}\n.own {border-color:#b5e3d8;background:var(--green);align-self:end;border-radius:12px 12px 2px}\n.own strong {color:#005647}\ntextarea {padding:12px;resize:vertical;display:block}\n@media(min-width:560px) and (pointer:fine) {\n  dialog {height:min(94dvh,920px);border-radius:18px;box-shadow:0 18px 56px #102e4830}\n  main {padding-inline:20px}\n  header {padding-inline:22px}\n}\n@media(hover:hover) {.row:hover,.person:hover,.thread:hover {border-color:var(--accent)}}\n@media(max-width:359px){\n  header {padding-inline:10px}\n  .brand {font-size:16px}\n  .brand svg {width:20px;margin-right:4px}\n  .flag,.small {font-size:11px}\n  main {padding-inline:10px}\n  .filters button {font-size:13px}\n  .row {gap:2px;padding:12px 10px}\n  .time {font-size:20px}\n}\n@media(max-height:500px){\n  header {padding-block:0 6px} h1 {font-size:20px;margin:0}\n  .tab {min-height:44px}\n}\n.check,.choice,summary {cursor:pointer;min-height:46px;display:flex;align-items:center;font-size:15px;gap:10px;padding:8px 10px;background:white;border-bottom:1px solid var(--line);line-height:1.35}\n.check input {accent-color:var(--accent);width:21px;height:21px;flex:none;cursor:pointer}\n.check:has(input:checked) {background:#e2f5ee}\n.fold,.preview,.choice {background:white;border-radius:10px;margin-bottom:8px;border:1px solid var(--line);overflow:hidden}\nsummary {font-weight:650;justify-content:space-between;border:0;padding:12px}\nsummary::after {content:\"+\";font-size:19px;color:var(--accent)}\n.fold[open] summary::after {content:\"−\"}\ndl {padding:0 12px 12px;margin:0}\ndt {margin-top:10px;font-size:13px;color:var(--muted)}\ndd {margin:2px 0}\n.preview {padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}\n.preview strong {display:block;color:var(--accent);margin-bottom:6px}\n.actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}\n.actions button {padding:7px 4px;min-height:44px;font-size:15px;margin:0 0 8px}\n.choice {width:100%;text-align:left;justify-content:space-between}\n.choice[aria-pressed=true] {border-color:var(--accent);background:var(--green);color:var(--accent)}\n.choice strong {font-variant-numeric:tabular-nums}\n.reminder {color:#783510;background:#fff0d6;padding:8px 10px;margin-bottom:10px;border-radius:6px;font-size:14px;font-weight:600}\n.worker {background:#fff;display:flex;align-items:stretch;border-radius:10px;margin-bottom:8px;border:1px solid var(--line);overflow:hidden}\n.worker .check {flex:none;width:46px;justify-content:center;border:none;padding:0}\n.worker .check span {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}\n.worker .person {min-width:0;gap:4px;flex:1;margin:0;padding:10px 10px 10px 2px;border:0}\n.worker .avatar {display:none}\n.worker .check:has(input:checked)+.person {background:#e2f5ee}\n.worker:focus-within {outline:2px solid #2281c8}\n.positive,.warn {font-size:13px;display:block;font-weight:600;margin-top:3px;color:var(--accent)}\n.warn {color:#9a370a}\n.cancelLink,.danger {min-height:48px;color:#a52a35;width:100%;margin:12px 0}\n.danger {background:#a52a35;color:white;border-radius:10px;padding:12px}\nselect.lookup {font:inherit;color:var(--ink);margin:8px 0}\n.stick {position:sticky;top:0;z-index:1;box-shadow:0 0 0 6px var(--paper)}\n.selection:not(:empty) {position:sticky;bottom:0;background:#fff;box-shadow:0 0 0 6px var(--paper),0 -6px 12px #11284025;border-radius:10px;padding:6px 8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}\n.selection .primary {flex:1;font-size:15px;margin:0}\n.selection .warn {width:100%}\n.selection .link {min-width:56px}\n.selection .primary,.selection .link {padding:6px}\nmain:has(.selection:not(:empty)) {scroll-padding-bottom:118px}\n@media(max-width:359px){.actions button,.selection .primary {font-size:14px}}\n.days,.dayFilters {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}\n[hidden] {display:none!important}\n.dayNav {display:grid;grid-template-columns:46px minmax(0,1fr) 46px;gap:7px;margin:0 0 10px}\n.dayNav button:not(.selectDay) {font-size:26px;line-height:1}\n.dayNav .selectDay {font-size:15px}\n.dayFilters {margin:10px 0 2px}\n.dayFilters .plainDay {display:flex;align-items:center;justify-content:center;gap:4px;padding:4px;font-size:12px;line-height:1.15}\n.dayCount {min-width:17px;border-radius:6px;padding:3px;background:#e6eff3;color:#193e59;font-variant-numeric:tabular-nums}\n.dayFilters .plainDay[aria-pressed=true] b {background:#fff;color:#005649}\n.dayFilters .overdue[aria-pressed=false] {color:#96331a;border-color:#ffc4a4;background:#fff2e8}\n.dayFilters .overdue[aria-pressed=false] b {color:#872e0a;background:#ffdbc8}\n.priorityChoice {font-size:14px;color:var(--accent);padding:4px 8px}\n.priorityChoice::before {content:'○';padding-right:6px}\n.priorityChoice[aria-pressed=true]::before {content:'✓'}\n.priorityChoice[aria-pressed=true] {background:var(--green);border-radius:8px}\n.priorityChoice:not([hidden])+.people .caption {margin-top:4px}\n.event .reminder {margin-top:8px}\n.plainDay {padding:6px 2px;font-size:13px;border:1px solid var(--line);border-radius:8px;background:#fff;overflow-wrap:anywhere}\n.plainDay[aria-pressed=true] {background:var(--accent);border-color:var(--accent);color:white}\n.plainDay:disabled {background:#dce4e9;color:#465c71}\n.notice {padding:10px;font-size:14px;color:var(--muted);margin:0}\n.event {background:white;padding:14px;border:1px solid var(--line);border-radius:12px;margin:10px 0}\n.chips {display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}\n.chips:empty {display:none}\n.category {padding:8px 12px;border-top:1px solid var(--line);font-size:15px}\n.category.active {background:var(--green);font-weight:700}\n.chooseTab,.jumpRow,.jump {display:flex;align-items:center;justify-content:space-between;color:var(--accent);gap:8px}\n.chooseTab {text-align:left;width:100%}\n.chooseTab svg,.jump svg {width:17px}\n.shiftWithLink {background:white;border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:10px}\n.shiftWithLink .row {border:0;margin:0;padding:13px 13px 9px}\n.jumpRow {margin:0 13px;border-top:1px solid #e3eaee}\n.jumpRow .meta {font-size:13px;margin:0}\n.jump {font-size:15px;justify-content:flex-end;min-width:50%}\n.extraChoices {grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}\n.extraChoices button {grid-column:span 2;font-size:13px}\n.extraChoices button:nth-child(n+4) {grid-column:span 3}\n@media (max-width:370px){.extraChoices button{font-size:12px}}\n.shiftWithLink:focus-within {outline:2px solid #2281c8}\n.optionBox {margin:8px 0}\n.options {display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:10px;padding:4px 12px 12px;align-items:end}\n.options label {font-size:14px;color:var(--muted);font-weight:600;min-width:0}\n.options select.lookup,.options input.lookup {font-size:16px;margin:4px 0 0;padding:4px 6px;min-width:0;max-width:100%;color:var(--ink);font-weight:400}\n.dayFilters .meta {font-size:13px;align-self:center}\n.event {overflow-wrap:anywhere}\n.calendarDate {height:44px;min-width:0;width:146px;padding:4px 6px;border:1px solid var(--line);border-radius:8px;background:white;color:var(--ink)}\n.calendarDate + button {padding:4px 7px;border-radius:8px}\n.calendarDate + button:disabled {background:none;color:#687b8c}\n.calendarDate + button:not(:disabled) {background:var(--accent);color:white}\nmain > .meta + .customer {margin-top:5px}\nmain > .between:has(.calendarDate) {margin:6px 0}\n.markImportant {color:#8e1623;background:#ffeaec;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:650}\n.bodytext {white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0;line-height:1.55}\n.reply {margin-top:12px;border-left:3px solid #aacbc6;padding:6px 0 0 12px}\n.reply .bodytext {font-size:15px}\n.dayFilters+.fold summary {font-size:14px;color:var(--muted);padding:8px 12px}\n@media(max-width:360px){.dayFilters{grid-template-columns:repeat(2,minmax(0,1fr))}}";
 // An invitation for this tab only. It never contains an account, a shift or a SharePoint document.
@@ -404,6 +444,76 @@ async function redeem(code){
     const left=stored.expires-Date.now();
     return Number.isSafeInteger(stored.expires)&&left>0&&left<=120000;
   }catch{return false}
+}
+// Optional direct view. The only other route is the user's explicit SharePoint button.
+function officePage(){
+  if(window.top!==window.self||document.hidden||location.href!==initialUrl||
+     location.origin!==officeOrigin||document.querySelector('input[type="password"]'))return false;
+  return rightPage()||(!location.search&&['/','/index.php'].includes(location.pathname)&&
+     Boolean(document.querySelector('#aktivitet_idag, #themaincontent .dashboard_content_inner')));
+}
+function allowedRead(target){
+  const prefix=workSite+'/_api/web/';
+  if(target===prefix+'currentuser?$select=Id,Title,PrincipalType')return true;
+  const list=prefix+"lists/getbytitle('TemponizerOverlevering')/";
+  if(target===list+"fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed"||
+     target===list+"fields/getbyinternalnameortitle('Notat')?$select=TypeAsString,RichText,AppendOnly")return true;
+  if(!target.startsWith(list+'items?'))return false;
+  const query=target.slice((list+'items?').length);
+  const match=/^\$select=Id,Title(?:,Notat)?&\$orderby=Title%20desc&\$top=(2|50)&\$filter=Title%20(eq|lt)%20'(\d{4}-\d{2}-\d{2})'$/.exec(query);
+  return Boolean(match&&(match[1]==='2'?match[2]==='eq':match[2]==='lt'));
+}
+function directRead(target,signal,active){
+  return new Promise((resolve,reject)=>{
+    if(!officePage()||!active()||signal.aborted||!allowedRead(target))return reject(Error('context'));
+    if(typeof GM_xmlhttpRequest!=='function')return reject(Error('extension'));
+    let settled=false,request;
+    function finish(error,value){
+      if(settled)return;
+      settled=true;
+      signal.removeEventListener('abort',cancel);
+      if(error)reject(Error(error));else resolve(value);
+    }
+    function cancel(){
+      finish('cancelled');
+      try{request?.abort()}catch{}
+    }
+    function receive(r){
+      if(settled)return;
+      if(signal.aborted||!active()||!officePage())return cancel();
+      try{
+        if(r.status===401||r.status===403)return finish('denied');
+        if(r.status===429||r.status===503)return finish('busy');
+        if(r.status!==200||r.redirected||typeof r.finalUrl!=='string'||!r.finalUrl||
+           new URL(r.finalUrl).href!==new URL(target).href)return finish('address');
+        const headers=new Headers();
+        if(typeof r.responseHeaders!=='string')return finish('headers');
+        for(const raw of r.responseHeaders.split(/\r?\n/)){
+          const i=raw.indexOf(':');
+          if(i<=0)continue;
+          const name=raw.slice(0,i).trim().toLowerCase();
+          if(!['content-range','content-type','date','location'].includes(name))continue;
+          if(headers.has(name))return finish('headers');
+          headers.set(name,raw.slice(i+1).trim());
+        }
+        if(headers.has('content-range')||headers.has('location'))return finish('headers');
+        if(!/^application\/json\b/i.test(headers.get('content-type')||''))return finish('format');
+        if(target.includes('/currentuser?')&&!Number.isFinite(Date.parse(headers.get('date')||'')))return finish('date');
+        if(typeof r.responseText!=='string')return finish('format');
+        const payload=JSON.parse(r.responseText);
+        finish('',{status:200,url:new URL(target).href,redirected:false,headers,json:async()=>payload});
+      }catch{finish('format')}
+    }
+    signal.addEventListener('abort',cancel,{once:true});
+    try{
+      request=GM_xmlhttpRequest({
+        method:'GET',url:target,redirect:'error',nocache:true,
+        headers:{Accept:'application/json;odata=verbose'},
+        onload:receive,onerror:()=>finish('connection'),ontimeout:()=>finish('time'),
+        onabort:()=>finish('cancelled')
+      });
+    }catch{finish('extension')}
+  });
 }
 let handoverWorkDayFormatter;
   function handoverWorkDate(time) {
@@ -763,7 +873,9 @@ function atWorkSite(){
   if(u.origin!==new URL(workSite).origin)return false;
   return /^\/sites\/Vikarkonsulenter(?:\/|\/SitePages\/[^/]*\.aspx|\/Lists\/TemponizerOverlevering\/AllItems\.aspx)?$/i.test(u.pathname);
 }
-async function loadDay(signal,requested,previous,progress){
+async function loadDay(signal,requested,previous,progress,inside){
+  const active=inside||atWorkSite;
+  const context=()=>active()&&!document.hidden&&!signal.aborted;
   progress('Arbejdskonto');
   const valid=condition=>{if(!condition)throw Error('invalid')};
   const source=createDayReader();
@@ -773,13 +885,14 @@ async function loadDay(signal,requested,previous,progress){
   const dateField=list+"fields/getbyinternalnameortitle('Title')?$select=EnforceUniqueValues,Indexed";
   const noteField=list+"fields/getbyinternalnameortitle('Notat')?$select=TypeAsString,RichText,AppendOnly";
   async function get(suffix){
-    valid(atWorkSite() && !signal.aborted && (suffix===dateField||suffix===noteField||suffix.startsWith(where)||suffix==='currentuser?$select=Id,Title,PrincipalType'));
+    valid(context() && (suffix===dateField||suffix===noteField||suffix.startsWith(where)||suffix==='currentuser?$select=Id,Title,PrincipalType'));
     const target=api+suffix;
-    const r=await fetch(target,{method:'GET',mode:'same-origin',credentials:'same-origin',redirect:'error',
+    if(!inside)valid(atWorkSite() && !signal.aborted);
+    const r=inside?await directRead(target,signal,inside):await fetch(target,{method:'GET',mode:'same-origin',credentials:'same-origin',redirect:'error',
       cache:'no-store',signal,headers:{Accept:'application/json;odata=verbose'}});
     if([401,403].includes(r.status))throw Error('denied');
     if([429,503].includes(r.status))throw Error('busy');
-    valid(r.status===200 && !r.headers.has('content-range') && !r.redirected && r.url===new URL(target).href && atWorkSite() && !signal.aborted &&
+    valid(r.status===200 && !r.headers.has('content-range') && !r.redirected && r.url===new URL(target).href && context() &&
       /^application\/json\b/i.test(r.headers.get('content-type')||''));
     const json=await r.json();
     valid(json?.d && Object.keys(json).length===1 && !signal.aborted);
@@ -850,7 +963,7 @@ async function loadDay(signal,requested,previous,progress){
   progress('Kontrol af arbejdskonto');
   const after=await identity();
   if(who.id!==after.id||who.name!==after.name||who.workday!==after.workday)throw Error('switch');
-  valid(atWorkSite()&&!signal.aborted);
+  valid(context());
   progress('Sammenhæng i historikken');
   const result=day.state==='open'?source.merge(day,history,date<who.workday):source.view({document:day});
   const parents=new Set(result.notes.filter(n=>!n.replyTo).map(n=>n.id));
@@ -861,7 +974,7 @@ async function loadDay(signal,requested,previous,progress){
   }
   return {day:result,who:after,stored:today.length===1};
 }
-function handoverPanel({el,button,screenView,alert,dialog,close}){
+function handoverPanel({el,button,screenView,alert,dialog,close,inside}){
   let pending=null,shown=null,filter='Åbne',query='',life,accountLock=null,importantOnly=false;
   const stamp=t=>new Date(t).toLocaleString('da-DK',{timeZone:'Europe/Copenhagen',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
   const dk=d=>d.split('-').reverse().join('.');
@@ -898,8 +1011,8 @@ function handoverPanel({el,button,screenView,alert,dialog,close}){
     const ctrl=new AbortController();pending=ctrl;
     const timeout=setTimeout(()=>ctrl.abort(),45000);
     try{
-      const data=await loadDay(ctrl.signal,date,accountLock,progress);
-      if(ctrl!==pending||!dialog.open||document.hidden||!atWorkSite())return;
+      const data=await loadDay(ctrl.signal,date,accountLock,progress,inside);
+      if(ctrl!==pending||!dialog.open||document.hidden||!(inside?inside():atWorkSite()))return;
       if(ctrl.signal.aborted)throw Error('timeout');
       if(keep?.day===data.day.date){filter=keep.filter;query=keep.query;importantOnly=keep.importantOnly}
       shown=data;accountLock={id:data.who.id,name:data.who.name};
@@ -912,9 +1025,16 @@ function handoverPanel({el,button,screenView,alert,dialog,close}){
       }
       life=setTimeout(close,Math.max(1,delay-1000));
     }catch(error){
-      if(ctrl!==pending||!dialog.open)return;
+      if(ctrl!==pending||!dialog.open||document.hidden||(inside&&!inside()))return;
       shown=null;
       const messages={
+        extension:'Tampermonkey kunne ikke starte opslaget. Kontrollér scriptets adgang til SharePoint.',
+        address:'Safari kunne ikke bekræfte SharePoint-adressen. Kontrollér din arbejdskonto.',
+        headers:'Svaret fra SharePoint var ufuldstændigt.',
+        date:'Tidspunktet fra SharePoint mangler. Arbejdsdagen kan ikke fastslås.',
+        format:'Overleveringen kunne ikke læses. Microsoft kan kræve login.',
+        connection:'Ingen forbindelse til overleveringen. Kontrollér din adgang til SharePoint i Safari.',
+        time:'Opslaget hos SharePoint tog for lang tid.',
         denied:'Microsoft 365 afviste adgang. Kontrollér din arbejdskonto og dine SharePoint-rettigheder.',
         busy:'SharePoint er optaget. Prøv senere.',
         switch:'Konto eller arbejdsdag skiftede. Luk og åbn overleveringen igen.',
@@ -923,9 +1043,13 @@ function handoverPanel({el,button,screenView,alert,dialog,close}){
       const box=screenView('Overlevering');
       box.append(alert(ctrl.signal.aborted?'Overlevering tog mere end 45 sekunder. Prøv senere.':
         messages[error.message]||'Kunne ikke hente en samlet visning. Kontrollér din arbejdskonto i Safari, og prøv igen.'),
-        el('div','meta','Stoppet ved '+stage+' · 0.4.0'));
-      if(error.message!=='switch')box.append(button('Hent igen',()=>load(date),'secondary'));
-      box.append(button('Ledige vagter',e=>switchPage(freeList,e),'link'));
+        el('div','meta','Stoppet ved '+stage+' · 0.5.0'));
+      if(!['switch','busy'].includes(error.message))box.append(button('Hent igen',()=>load(date),inside?'primary':'secondary'));
+      if(inside){
+        if(!['busy','switch'].includes(error.message))box.append(
+          button('Åbn i SharePoint',e=>switchPage(workSite+'/',e),'secondary'),
+          el('p','muted','Brug kun denne mulighed, hvis du vil forlade Temponizer og åbne jeres SharePoint-side.'));
+      }else box.append(button('Ledige vagter',e=>switchPage(freeList,e),'link'));
       box.dataset.result='error';
     }finally{
       clearTimeout(timeout);
@@ -966,14 +1090,26 @@ function handoverPanel({el,button,screenView,alert,dialog,close}){
     account.append(el('span','',who.name+' · Hentet '+stamp(who.stamp)),
       button('Opdatér',()=>load(day.date===who.workday?undefined:day.date),'link'));
     const links=el('nav');
-    links.append(button('Mailtekst',mail,'tab'),button('Ledige vagter',e=>switchPage(freeList,e),'tab'));
+    links.append(button('Mailtekst',mail,'tab'),inside?
+      button('Tilbage til Temponizer',close,'tab'):button('Ledige vagter',e=>switchPage(freeList,e),'tab'));
     area.append(account,controls,title);
     dialog.append(links);
     if(!stored)area.append(el('div','notice','Ingen gemt dagsrække. Eventuelle videreførte hændelser vises nedenfor.'));
     if(day.state!=='open')area.append(alert(day.closed?'Dagen er afsluttet. Du ser den gemte version.':'Der er åbnet en Outlook-kladde. Du ser den gemte version.'));
-    const bar=el('input','lookup');
-    bar.type='search';bar.placeholder='Søg i hændelser og opfølgninger';bar.setAttribute('aria-label',bar.placeholder);bar.value=query;
-    bar.autocomplete='off';bar.spellcheck=false;
+    const bar=el(inside?'select':'input','lookup');
+    if(inside){
+      bar.setAttribute('aria-label','Filtrér efter forfatter');
+      const all=el('option','','Alle forfattere');all.value='';bar.append(all);
+      const authors=new Map(day.notes.map(n=>[String(n.authorId),n.author]));
+      for(const [id,name] of [...authors].sort((a,b)=>a[1].localeCompare(b[1],'da'))){
+        const option=el('option','',name);option.value=id;bar.append(option);
+      }
+      if(!authors.has(query))query='';
+    }else{
+      bar.type='search';bar.placeholder='Søg i hændelser og opfølgninger';bar.setAttribute('aria-label',bar.placeholder);
+      bar.autocomplete='off';bar.spellcheck=false;
+    }
+    bar.value=query;
     const controls2=el('div','dayFilters'),results=el('div','people');
     const only=button('Kun vigtige',()=>{importantOnly=!importantOnly;render()},'priorityChoice');
     only.setAttribute('aria-label','Kun vigtige');
@@ -1005,14 +1141,14 @@ function handoverPanel({el,button,screenView,alert,dialog,close}){
     }
     function render(){
       const term=query.trim().toLocaleLowerCase('da');
-      const pool=threads.filter(({root:n,replies})=>!term||[n,...replies].some(x=>
+      const pool=threads.filter(({root:n,replies})=>!term||[n,...replies].some(x=>inside?String(x.authorId)===term:
           (x.text+' '+x.author+' '+(x.task?.ownerName||'')).toLocaleLowerCase('da').includes(term)));
       const matches=pool.filter(({root:n})=>member(n,filter)&&(!importantOnly||n.important));
       for(const btn of controls2.querySelectorAll('button')){
         const key=btn.getAttribute('aria-label');
         const total=pool.filter(t=>member(t.root,key)).length;
         btn.lastChild.textContent=String(total);
-        btn.setAttribute('aria-description',total+' i søgningen');
+        btn.setAttribute('aria-description',total+' i udvalget');
         btn.setAttribute('aria-pressed',String(key===filter));
         btn.classList.toggle('overdue',key==='Forfaldne'&&total>0);
       }
@@ -1049,9 +1185,10 @@ function handoverPanel({el,button,screenView,alert,dialog,close}){
       chip.append(el('span','',value),el('b','dayCount'));
       controls2.append(chip);
     }
-    bar.addEventListener('input',()=>{query=bar.value;render()});
+    bar.addEventListener(inside?'change':'input',()=>{query=bar.value;render()});
     const note=el('details','fold');
-    note.append(el('summary','','Om denne visning'),el('p','notice','Arbejdsdagen skifter kl. 01 dansk tid. Mine viser åbne opgaver med din arbejdskonto som ansvarlig. Antal følger søgningen. Forfald gælder ved hentning. Kun gemte Set-kvitteringer vises. Forfatterens automatiske kvittering kan mangle, så en hændelse kan stå længere her end på pc. Tjek Set viser mulige afslutninger. Kun pc’en kontrollerer læserkredsen. Læsning kvitterer ikke. Visningen lukker efter 10 minutter.'));
+    note.append(el('summary','','Om denne visning'),el('p','notice','Arbejdsdagen skifter kl. 01 dansk tid. Mine viser åbne opgaver med din arbejdskonto som ansvarlig. Antal følger dit valg i søgefeltet eller forfatterlisten. Forfald gælder ved hentning. Kun gemte Set-kvitteringer vises. Forfatterens automatiske kvittering kan mangle, så en hændelse kan stå længere her end på pc. Tjek Set viser mulige afslutninger. Kun pc’en kontrollerer læserkredsen. Læsning kvitterer ikke. Visningen lukker efter 10 minutter.'));
+    if(inside)note.append(el('p','notice','Her kan du vælge en forfatter for at se hændelser og svar. Fritekstsøgning findes på SharePoint.'));
     area.append(bar,controls2,only,results,note);
     render();area.dataset.result='ok';
   }
@@ -1260,7 +1397,7 @@ function workerList() {
   const unique=items.filter(item=>names.get(item.name.toLocaleLowerCase('da'))===1);
   const expected=job.category.match(/\((\d+)\)$/)?.[1];
   if(expected!==undefined && rows.length>Number(expected))return reject;
-  return {job,items:unique,partial:rows.length!==unique.length || (expected!==undefined && Number(expected)!==unique.length)};
+  return {job,evidence:headers[0],items:unique,partial:rows.length!==unique.length || (expected!==undefined && Number(expected)!==unique.length)};
 }
 function read() {
   const unavailable={items:[],partial:true};
@@ -1303,7 +1440,7 @@ function read() {
     const data={date,time,role,customer,order,count,kind,link};
     items.push({...data,key:row.id,row,signature:JSON.stringify(data)});
   }
-  return {items,partial};
+  return {items,partial,evidence:header};
 }
 let clearHighlight=()=>{};
 function unchanged(item){
@@ -1370,9 +1507,8 @@ if (typeof HTMLDialogElement!=='undefined' && HTMLDialogElement.prototype.showMo
     if(/^[a-f0-9]{32}$/.test(destination))redeem(destination).then(show);
     else show(false);
   }
-  else if(location.origin==='https://ajourcare.temponizer.dk' && ['/','/index.php'].includes(location.pathname) && !location.search &&
-    document.querySelector('#aktivitet_idag, #themaincontent .dashboard_content_inner') && !document.querySelector('input[type="password"]')){
-    mount({home:true,read:()=>({items:[],partial:false})});
+  else if(officePage()){
+    mount({home:true,read:()=>({items:[],partial:false,evidence:document.querySelector('#aktivitet_idag, #themaincontent .dashboard_content_inner')})});
   }
 }
 })();
